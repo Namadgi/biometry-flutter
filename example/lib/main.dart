@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:developer' as dev;
 import 'dart:io';
 
@@ -5,12 +6,16 @@ import 'package:biometry/biometry.dart';
 import 'package:biometry/biometry_scanner_widget.dart';
 import 'package:flutter/material.dart';
 
+/// How a result is presented in the results panel.
+enum ResultStatus { success, warning, failure }
+
 // theme constants
 class AppTheme {
   static const primaryColor = Color(0xFF1A2132);
   static const accentColor = Color.fromARGB(255, 105, 124, 164);
   static const successColor = Color(0xFF4CAF50);
   static const errorColor = Color(0xFFEF5350);
+  static const warningColor = Color(0xFFFBBF24);
   static const textColorSecondary = Color(0xFF6B7280);
   static const textColorDisabled = Color(0xFFB0BEC5);
 
@@ -55,15 +60,20 @@ class BiometryHomePageState extends State<BiometryHomePage>
   final TextEditingController _tokenController = TextEditingController();
   final TextEditingController _fullNameController = TextEditingController();
   final TextEditingController _userIdController = TextEditingController();
-  final TextEditingController _consentIdController = TextEditingController();
 
   File? _capturedVideo;
   String _result = '';
+  ResultStatus _resultStatus = ResultStatus.failure;
   bool _isProcessing = false;
   Biometry? _biometry;
   bool _isBiometryInitialized = false;
   late AnimationController _animationController;
   bool _showResultsPanel = false;
+  bool _obscureToken = true;
+  // TODO: Recorded locally only. Enrollment checks an authorization/storage
+  // consent that the SDK can't currently record; send this agreement to the
+  // API once the backend/SDK adds a consent call for it.
+  bool _hasAgreedToConsent = false;
 
   @override
   void initState() {
@@ -79,7 +89,6 @@ class BiometryHomePageState extends State<BiometryHomePage>
     _tokenController.dispose();
     _fullNameController.dispose();
     _userIdController.dispose();
-    _consentIdController.dispose();
     _animationController.dispose();
     super.dispose();
   }
@@ -108,6 +117,7 @@ class BiometryHomePageState extends State<BiometryHomePage>
       );
       setState(() {
         _isBiometryInitialized = true;
+        _hasAgreedToConsent = false;
       });
 
       _showSnackBar('Biometry initialized successfully');
@@ -141,30 +151,37 @@ class BiometryHomePageState extends State<BiometryHomePage>
       _animationController.forward();
     });
     try {
+      // The SDK throws on any non-2xx status, so a returned response only
+      // means the request went through. When the body carries a `decision`
+      // (e.g. endSession), that decision is the actual outcome.
       final response = await operationCallback();
-      setState(() {
-        if (response.statusCode == 200 || response.statusCode == 201) {
-          _result = '$successMessage\n${response.body}';
-        } else {
-          _result = '$errorMessage: ${response.statusCode}\n${response.body}';
-        }
-        _showResultsPanel = true;
-      });
+      final decision = _decisionOf(response.body);
+      if (decision == null) {
+        _setResult('$successMessage\n${_formatBody(response.body)}',
+            status: ResultStatus.success);
+      } else {
+        final reasons = decision.reasons.map((r) => '• $r').join('\n');
+        _setResult(
+          '$successMessage — decision: ${decision.status.toUpperCase()}'
+          '${reasons.isEmpty ? '' : '\n$reasons'}'
+          '\n\n${_formatBody(response.body)}',
+          status: _statusForDecision(decision.status),
+        );
+      }
+    } on BiometryApiException catch (e) {
+      _setResult('$errorMessage (HTTP ${e.statusCode})\n${_formatBody(e.body)}',
+          status: ResultStatus.failure);
+    } on BiometryException catch (e) {
+      _setResult('$errorMessage: ${e.message}', status: ResultStatus.failure);
+    } on SocketException catch (e) {
+      _setResult('Network error: ${e.message}', status: ResultStatus.failure);
     } on HttpException catch (e) {
-      setState(() {
-        _result = 'Network error: $e';
-        _showResultsPanel = true;
-      });
+      _setResult('Network error: ${e.message}', status: ResultStatus.failure);
     } on FormatException catch (e) {
-      setState(() {
-        _result = 'Invalid response format: $e';
-        _showResultsPanel = true;
-      });
+      _setResult('Invalid response format: ${e.message}',
+          status: ResultStatus.failure);
     } catch (e) {
-      setState(() {
-        _result = 'Unexpected error: $e';
-        _showResultsPanel = true;
-      });
+      _setResult('Unexpected error: $e', status: ResultStatus.failure);
     } finally {
       setState(() {
         _isProcessing = false;
@@ -173,68 +190,106 @@ class BiometryHomePageState extends State<BiometryHomePage>
     }
   }
 
-  Future<void> _approveConsent() async {
-    final consentId = _consentIdController.text.trim();
-    if (consentId.isEmpty) {
-      _showSnackBar('Please enter a consent template ID.');
-      return;
-    }
-    await _executeBiometricOperation(
-      operationCallback: () => _biometry!.approveConsent(consentId: consentId),
-      successMessage: 'Consent approved successfully!',
-      errorMessage: 'Failed to approve consent',
-    );
-  }
-
-  Future<void> _getConsentApprovals() async {
-    if (_biometry == null || !_isBiometryInitialized) {
-      _showSnackBar('Biometry is not initialized.');
-      return;
-    }
+  void _setResult(String text, {required ResultStatus status}) {
     setState(() {
-      _isProcessing = true;
-      _result = '';
-      _animationController.forward();
+      _result = text;
+      _resultStatus = status;
+      _showResultsPanel = true;
     });
+  }
+
+  /// Reads the `decision` object (at the top level or under `data`) from a
+  /// response body, or returns null if there is none.
+  static ({String status, List<String> reasons})? _decisionOf(String body) {
     try {
-      final approvals = await _biometry!.getConsentApprovals();
-      setState(() {
-        _result = _formatConsentApprovals(approvals);
-        _showResultsPanel = true;
-      });
-    } catch (e) {
-      setState(() {
-        _result = 'Failed to fetch consent approvals: $e';
-        _showResultsPanel = true;
-      });
-    } finally {
-      setState(() {
-        _isProcessing = false;
-        _animationController.reverse();
-      });
+      final json = jsonDecode(body);
+      if (json is! Map) return null;
+      final data = json['data'];
+      final decision =
+          json['decision'] ?? (data is Map ? data['decision'] : null);
+      if (decision is! Map || decision['status'] is! String) return null;
+      final reasons = decision['reasons'];
+      return (
+        status: decision['status'] as String,
+        reasons: reasons is List ? reasons.map((r) => '$r').toList() : [],
+      );
+    } on FormatException {
+      return null;
     }
   }
 
-  String _formatConsentApprovals(List<ConsentApproval> approvals) {
-    if (approvals.isEmpty) {
-      return 'No consent approvals recorded yet.';
+  /// Approved decisions are a success and rejections a failure. Anything
+  /// else — `refer` or an unrecognised status — needs review.
+  static ResultStatus _statusForDecision(String status) {
+    switch (status.toLowerCase()) {
+      case 'approve':
+      case 'approved':
+      case 'accept':
+      case 'accepted':
+      case 'pass':
+      case 'passed':
+        return ResultStatus.success;
+      case 'reject':
+      case 'rejected':
+      case 'decline':
+      case 'declined':
+      case 'deny':
+      case 'denied':
+      case 'fail':
+      case 'failed':
+        return ResultStatus.failure;
+      default:
+        return ResultStatus.warning;
     }
-    final entries = approvals
-        .map(
-            (a) => '  • ${a.consentId} — approved on ${a.approvedAt.toLocal()}')
-        .join('\n');
-    return 'Consent Approvals for ${_biometry!.fullName}\n\n$entries';
+  }
+
+  Color get _resultColor => switch (_resultStatus) {
+        ResultStatus.success => AppTheme.successColor,
+        ResultStatus.warning => AppTheme.warningColor,
+        ResultStatus.failure => AppTheme.errorColor,
+      };
+
+  IconData get _resultIcon => switch (_resultStatus) {
+        ResultStatus.success => Icons.check_circle,
+        ResultStatus.warning => Icons.help,
+        ResultStatus.failure => Icons.error,
+      };
+
+  /// Pretty-prints a JSON response body, replacing very long strings (such
+  /// as the base64 `portrait_photo` from docAuth) with a short placeholder.
+  static String _formatBody(String body) {
+    if (body.trim().isEmpty) return '';
+    try {
+      return const JsonEncoder.withIndent('  ')
+          .convert(_shortenLongStrings(jsonDecode(body)));
+    } on FormatException {
+      return body;
+    }
+  }
+
+  static Object? _shortenLongStrings(Object? value) {
+    if (value is Map) {
+      return value.map((k, v) => MapEntry(k, _shortenLongStrings(v)));
+    }
+    if (value is List) return value.map(_shortenLongStrings).toList();
+    if (value is String && value.length > 200) {
+      return '<${value.length} characters omitted>';
+    }
+    return value;
   }
 
   Future<void> _endSession() async {
     await _executeBiometricOperation(
       operationCallback: () => _biometry!.endSession(),
-      successMessage: 'Session ended successfully!',
+      successMessage: 'Session ended',
       errorMessage: 'Failed to end session',
     );
-    // Clear captured video for security
+    // endSession() already deletes captures in the temp directory; delete
+    // the video here too in case it was stored elsewhere.
     if (_capturedVideo != null) {
-      await _capturedVideo!.delete();
+      if (await _capturedVideo!.exists()) {
+        await _capturedVideo!.delete();
+      }
       setState(() {
         _capturedVideo = null;
       });
@@ -244,7 +299,7 @@ class BiometryHomePageState extends State<BiometryHomePage>
   Future<void> _livenessCheck() async {
     await _executeBiometricOperation(
       operationCallback: () => _biometry!.livenessCheck(video: _capturedVideo!),
-      successMessage: 'Liveness check completed!',
+      successMessage: 'Liveness check completed',
       errorMessage: 'Failed to check liveness',
       requireVideo: true,
     );
@@ -253,7 +308,7 @@ class BiometryHomePageState extends State<BiometryHomePage>
   Future<void> _faceVerify() async {
     await _executeBiometricOperation(
       operationCallback: () => _biometry!.faceVerify(video: _capturedVideo!),
-      successMessage: 'Face verified successfully!',
+      successMessage: 'Face verification completed',
       errorMessage: 'Failed to verify face',
       requireVideo: true,
     );
@@ -262,7 +317,7 @@ class BiometryHomePageState extends State<BiometryHomePage>
   Future<void> _voiceVerify() async {
     await _executeBiometricOperation(
       operationCallback: () => _biometry!.voiceVerify(video: _capturedVideo!),
-      successMessage: 'Voice verified successfully!',
+      successMessage: 'Voice verification completed',
       errorMessage: 'Failed to verify voice',
       requireVideo: true,
     );
@@ -271,7 +326,7 @@ class BiometryHomePageState extends State<BiometryHomePage>
   Future<void> _deepfakeCheck() async {
     await _executeBiometricOperation(
       operationCallback: () => _biometry!.deepfakeCheck(video: _capturedVideo!),
-      successMessage: 'Deepfake check submitted!',
+      successMessage: 'Deepfake check submitted',
       errorMessage: 'Failed to submit deepfake check',
       requireVideo: true,
     );
@@ -280,7 +335,7 @@ class BiometryHomePageState extends State<BiometryHomePage>
   Future<void> _processDocAuth() async {
     await _executeBiometricOperation(
       operationCallback: () => _biometry!.docAuth(),
-      successMessage: 'Document authenticated successfully!',
+      successMessage: 'Document check completed',
       errorMessage: 'Failed to authenticate document',
     );
   }
@@ -288,7 +343,7 @@ class BiometryHomePageState extends State<BiometryHomePage>
   Future<void> _faceMatch() async {
     await _executeBiometricOperation(
       operationCallback: () => _biometry!.faceMatch(),
-      successMessage: 'Face match processed successfully!',
+      successMessage: 'Face match completed',
       errorMessage: 'Failed to match face',
     );
   }
@@ -297,7 +352,7 @@ class BiometryHomePageState extends State<BiometryHomePage>
     await _executeBiometricOperation(
       operationCallback: () =>
           _biometry!.enrolVoice(videoFile: _capturedVideo!),
-      successMessage: 'Voice enrolled successfully!',
+      successMessage: 'Voice enrolled',
       errorMessage: 'Failed to enroll voice',
       requireVideo: true,
     );
@@ -306,7 +361,7 @@ class BiometryHomePageState extends State<BiometryHomePage>
   Future<void> _enrollFace() async {
     await _executeBiometricOperation(
       operationCallback: () => _biometry!.enrolFace(),
-      successMessage: 'Face enrolled successfully!',
+      successMessage: 'Face enrolled',
       errorMessage: 'Failed to enroll face',
     );
   }
@@ -510,12 +565,27 @@ class BiometryHomePageState extends State<BiometryHomePage>
                           const SizedBox(height: 16),
                           TextFormField(
                             controller: _tokenController,
+                            obscureText: _obscureToken,
+                            enableSuggestions: false,
+                            autocorrect: false,
                             decoration: InputDecoration(
                               labelText: 'Token',
                               labelStyle:
                                   TextStyle(color: AppTheme.textColorSecondary),
                               prefixIcon: Icon(Icons.vpn_key,
                                   color: AppTheme.accentColor),
+                              suffixIcon: IconButton(
+                                icon: Icon(
+                                  _obscureToken
+                                      ? Icons.visibility
+                                      : Icons.visibility_off,
+                                  color: AppTheme.textColorSecondary,
+                                ),
+                                tooltip:
+                                    _obscureToken ? 'Show token' : 'Hide token',
+                                onPressed: () => setState(
+                                    () => _obscureToken = !_obscureToken),
+                              ),
                               filled: true,
                               fillColor: const Color(0xFF1F2937),
                               border: OutlineInputBorder(
@@ -607,56 +677,32 @@ class BiometryHomePageState extends State<BiometryHomePage>
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             const Text(
-                              'Consent Management',
+                              'Consent',
                               style: TextStyle(
                                 color: Colors.white,
                                 fontWeight: FontWeight.bold,
                                 fontSize: 20,
                               ),
-                              semanticsLabel: 'Consent Management Section',
+                              semanticsLabel: 'Consent Section',
                             ),
                             const SizedBox(height: 8),
                             const Text(
-                              'Consents are required for enrollment. Enter the ID of a '
-                              'consent template configured in the Biometry dashboard.',
+                              'I agree to the processing of my biometric data '
+                              'for identity verification.',
                               style: TextStyle(
                                 color: Color(0xFF9CA3AF),
                                 fontSize: 14,
                               ),
                             ),
-                            const SizedBox(height: 16),
-                            TextFormField(
-                              controller: _consentIdController,
-                              decoration: InputDecoration(
-                                labelText: 'Consent Template ID',
-                                labelStyle: TextStyle(
-                                    color: AppTheme.textColorSecondary),
-                                prefixIcon: Icon(Icons.fact_check,
-                                    color: AppTheme.accentColor),
-                                filled: true,
-                                fillColor: const Color(0xFF1F2937),
-                                border: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                  borderSide: BorderSide.none,
-                                ),
-                                contentPadding: const EdgeInsets.symmetric(
-                                    horizontal: 16, vertical: 12),
-                              ),
-                              style: const TextStyle(color: Colors.white),
-                            ),
                             const SizedBox(height: 12),
                             _buildActionButton(
-                              label: 'Approve Consent',
+                              label: _hasAgreedToConsent ? 'Agreed' : 'I Agree',
                               icon: Icons.check_circle,
-                              onPressed: _approveConsent,
-                              tooltip:
-                                  'Record approval of the consent template above',
-                            ),
-                            _buildActionButton(
-                              label: 'View Consent Approvals',
-                              icon: Icons.history,
-                              onPressed: _getConsentApprovals,
-                              tooltip: 'Retrieve recorded consent approvals',
+                              onPressed: _hasAgreedToConsent
+                                  ? null
+                                  : () => setState(
+                                      () => _hasAgreedToConsent = true),
+                              tooltip: 'Agree to biometric data processing',
                             ),
                           ],
                         ),
@@ -750,16 +796,23 @@ class BiometryHomePageState extends State<BiometryHomePage>
                             ),
                             _buildActionButton(
                               label: 'Enroll Face',
-                              onPressed: _enrollFace,
+                              onPressed:
+                                  _hasAgreedToConsent ? _enrollFace : null,
                               icon: Icons.face,
-                              tooltip: 'Enroll facial biometrics',
+                              tooltip: _hasAgreedToConsent
+                                  ? 'Enroll facial biometrics'
+                                  : 'Agree to the consent above to enroll',
                             ),
                             _buildActionButton(
                               label: 'Enroll Voice',
                               onPressed:
-                                  _capturedVideo != null ? _enrollVoice : null,
+                                  _hasAgreedToConsent && _capturedVideo != null
+                                      ? _enrollVoice
+                                      : null,
                               icon: Icons.mic,
-                              tooltip: 'Enroll voice biometrics',
+                              tooltip: _hasAgreedToConsent
+                                  ? 'Enroll voice biometrics'
+                                  : 'Agree to the consent above to enroll',
                             ),
                             _buildActionButton(
                               label: 'Face Match',
@@ -895,21 +948,12 @@ class BiometryHomePageState extends State<BiometryHomePage>
                         ),
                       if (_result.isNotEmpty)
                         ListTile(
-                          leading: Icon(
-                            _result.contains('successfully')
-                                ? Icons.check_circle
-                                : Icons.error,
-                            color: _result.contains('successfully')
-                                ? AppTheme.successColor
-                                : AppTheme.errorColor,
-                          ),
+                          leading: Icon(_resultIcon, color: _resultColor),
                           title: Text(
                             _result,
                             style: TextStyle(
                               fontSize: 16,
-                              color: _result.contains('successfully')
-                                  ? AppTheme.successColor
-                                  : AppTheme.errorColor,
+                              color: _resultColor,
                             ),
                             semanticsLabel: _result,
                           ),

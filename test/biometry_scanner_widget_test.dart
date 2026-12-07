@@ -35,6 +35,7 @@ class TestBiometryScannerWidget extends BiometryScannerWidget {
     super.key,
     required super.phrase,
     required super.onCapture,
+    super.onError,
     super.testController,
   });
 
@@ -53,13 +54,22 @@ class TestBiometryScannerWidgetState extends BiometryScannerWidgetState {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  // The widget configures the audio session before recording; answer its
+  // platform channel so the call completes under the test's fake async zone.
+  TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+      .setMockMethodCallHandler(
+        const MethodChannel('com.ryanheise.audio_session'),
+        (call) async => null,
+      );
+
   // Create instances of the generated mocks.
   final mockCameraController = MockCameraController();
   final mockCameraDescription = MockCameraDescription();
 
   // Set up stubs for CameraDescription.
-  when(mockCameraDescription.lensDirection)
-      .thenReturn(CameraLensDirection.front);
+  when(
+    mockCameraDescription.lensDirection,
+  ).thenReturn(CameraLensDirection.front);
 
   // Stub CameraController.initialize() so it completes.
   when(mockCameraController.initialize()).thenAnswer((_) async {});
@@ -91,8 +101,9 @@ void main() {
 
   // Stub stopVideoRecording() to return a FakeXFile with the expected path.
   final fakeXFile = FakeXFile('fake_path/video.mp4');
-  when(mockCameraController.stopVideoRecording())
-      .thenAnswer((_) async => fakeXFile);
+  when(
+    mockCameraController.stopVideoRecording(),
+  ).thenAnswer((_) async => fakeXFile);
 
   // *** IMPORTANT: Stub buildPreview() so that the CameraPreview widget can call it.
   when(mockCameraController.buildPreview()).thenReturn(Container());
@@ -110,8 +121,9 @@ void main() {
       final fakeXFile = FakeXFile(tempFilePath);
 
       // Stub stopVideoRecording() to return the updated FakeXFile.
-      when(mockCameraController.stopVideoRecording())
-          .thenAnswer((_) async => fakeXFile);
+      when(
+        mockCameraController.stopVideoRecording(),
+      ).thenAnswer((_) async => fakeXFile);
 
       File? capturedFile;
       void onCaptureCallback(File file) {
@@ -136,14 +148,70 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
       await tester.pump();
 
-      expect(capturedFile, isNotNull,
-          reason: 'onCapture should have been called');
-      expect(capturedFile!.path, equals(tempFilePath),
-          reason: 'Captured file path should match');
+      expect(
+        capturedFile,
+        isNotNull,
+        reason: 'onCapture should have been called',
+      );
+      expect(
+        capturedFile!.path,
+        equals(tempFilePath),
+        reason: 'Captured file path should match',
+      );
 
       // Clean up the temporary file and directory.
       tempFile.deleteSync();
       tempDir.deleteSync();
     },
   );
+
+  testWidgets('shows an error and calls onError when the camera fails', (
+    WidgetTester tester,
+  ) async {
+    final failingController = MockCameraController();
+    when(
+      failingController.initialize(),
+    ).thenThrow(CameraException('CameraAccessDenied', 'denied'));
+    when(
+      failingController.value,
+    ).thenReturn(cameraValue.copyWith(isInitialized: false));
+
+    Object? reportedError;
+    var captured = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: TestBiometryScannerWidget(
+          phrase: 'One Two Three',
+          onCapture: (_) => captured = true,
+          onError: (error) => reportedError = error,
+          testController: failingController,
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.text('The camera could not be started.'), findsOneWidget);
+    expect(reportedError, isA<CameraException>());
+    expect(captured, isFalse);
+  });
+
+  testWidgets('does not throw when disposed mid-recording', (
+    WidgetTester tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: TestBiometryScannerWidget(
+          phrase: 'One Two Three',
+          onCapture: (_) {},
+          testController: mockCameraController,
+        ),
+      ),
+    );
+    await tester.pump(const Duration(seconds: 1));
+
+    await tester.pumpWidget(const MaterialApp(home: SizedBox()));
+    await tester.pump(const Duration(seconds: 5));
+
+    expect(tester.takeException(), isNull);
+  });
 }
