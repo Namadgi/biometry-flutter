@@ -1,4 +1,4 @@
-## [3.0.0] - Unreleased
+## [3.0.0] - 2026-12-09
 
 ### Changed (Breaking)
 - `resetPhrase()` and `dispose()` are now instance methods. Each `Biometry` instance keeps its own phrase, so creating a second instance no longer changes the first one's phrase. `dispose()` now returns a `Future`, deletes the session's captured files, and closes the HTTP client if the SDK created it.
