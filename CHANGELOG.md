@@ -1,6 +1,18 @@
-## [2.1.0] - Unreleased
+## [3.0.0] - 2026-12-09
+
+### Changed (Breaking)
+- `dispose()` is now an instance method that returns a `Future`. It deletes the session's captured files and closes the HTTP client if the SDK created it. (The phrase stays static, because `setChallenge()` is called before `initialize()`.)
+- API failures throw a `BiometryApiException` (with `statusCode` and `body`), and other failures throw a `BiometryException`. Both implement `Exception`, so existing `on Exception` handlers still catch them.
+- `approveConsent()` and `endSession()` now throw on a non-2xx status instead of returning the error response. `deepfakeCheck()` accepts any 2xx status.
+- `endSession()` only deletes files the SDK captured during the session (scanned document, portrait photo, and videos passed to the SDK from the temporary directory). Previously it deleted every file in the app's temporary directory, including files that belonged to the host app.
+- The audio session is configured when `BiometryScannerWidget` starts recording instead of in `Biometry.initialize()`, so the host app's audio is only affected during a capture.
+- Requires Dart 3.10 / Flutter 3.38 or later, because `camera` 0.12 requires them.
+- Updated `camera` to `^0.12.0+2`, which supports the latest 0.12.x releases. No changes to the SDK's API.
+- `BiometryScannerWidget` now imports `package:flutter/widgets.dart` instead of the deprecated `package:flutter/material.dart`. While the camera starts, it shows an empty progress ring instead of a Material `CircularProgressIndicator`.
 
 ### Added
+- Documentation for the `BiometryScannerWidgetState` constructor, completing API documentation coverage.
+- `BiometryScannerWidget.onError`, called when the camera can't be started or recording fails. The widget shows an error message instead of crashing.
 - `Biometry.setChallenge(challenge)` — use the liveness challenge your backend issued as the phrase the user speaks (BM-526). The SDK displays it exactly as given and sends it spelled out as words in `phrase`. It must be the digits `0`-`9` only, 7 to 12 of them (`Biometry.minChallengeDigits`, `Biometry.maxChallengeDigits`); anything else throws an `ArgumentError` instead of falling back to local digits. A challenge set before `initialize()` is kept, and stays set across calls (one recording can go to `livenessCheck()` and then `voiceVerify()`); it is replaced only by another `setChallenge`, `clearChallenge()` or `resetPhrase()`. Call `setChallenge` for every login attempt. We recommend 8 distinct digits from 1-9.
 - `Biometry.clearChallenge()` — forgets the challenge when a login attempt is abandoned; the next `initialize()` falls back to the deprecated device-generated digits unless `setChallenge` is called first. Until then `phraseWords`, `livenessCheck()`, `voiceVerify()` and `enrolVoice()` throw a `StateError` instead of sending an empty phrase or starting a near-empty recording; `faceVerify()` needs no challenge and still works.
 - `Biometry.challengeWords(challenge)` — spells a challenge out as the words to show (for example in `BiometryScannerWidget(phrase: ...)`) without a `Biometry` instance.
@@ -25,7 +37,18 @@
 
 ### Deprecated
 - Generating the phrase on the device: the digits `initialize()` picks when no challenge is set, and `Biometry.resetPhrase()`. A device-chosen phrase does not stop a pre-recorded video being replayed with a matching phrase. Have your backend generate the challenge, store it, and send its own copy to the liveness call. Existing apps keep working, but the first fallback in a process now prints a one-time deprecation warning (via `debugPrint`) pointing to https://developer.biometrysolutions.com/concepts/liveness-challenge/.
-- `fullName` on `initialize()` and the `Biometry.fullName` field. The v2 API identifies users by `userId` and has never received it. It is now optional, `Biometry.fullName` returns an empty string when it was not passed, and both will be removed in 3.0.0.
+- `fullName` on `initialize()` and the `Biometry.fullName` field. The v2 API identifies users by `userId` and has never received it. It is now optional, `Biometry.fullName` returns an empty string when it was not passed, and both will be removed in a future major version.
+
+### Fixed
+- The portrait photo from `docAuth()` is saved to the temporary directory (excluded from device backups) instead of the documents directory, and it is deleted when the session ends. Its file extension now matches the real image format.
+- `docAuth()` no longer keeps the portrait from an earlier scan when the new response has none.
+- `assertConsent()` re-fetches approvals when the cached list doesn't contain the consent, so approvals recorded elsewhere are picked up.
+- `BiometryScannerWidget` no longer throws when no camera is available, when camera permission is denied, or when it is disposed mid-recording. The uncompressed recording is deleted after compression.
+- Videos are sent with the correct content type (`video/quicktime` for `.mov`), and `file://` scan paths are decoded correctly.
+- Debug logs no longer include the bearer token, request headers, the spoken phrase, or response bodies. All SDK logging is now limited to debug builds.
+
+### Removed
+- Unused dependencies: `speech_to_text` (which added native speech-recognition code and permission requirements to every app), plus the dev dependencies `json_serializable`, `logging` and `build_runner_core`. `camera_platform_interface` moved to `dev_dependencies`.
 
 ## [2.0.0] - 2026-07-21
 

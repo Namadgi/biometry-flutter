@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:mockito/annotations.dart';
 import 'package:mockito/mockito.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 
 import 'biometry_test.mocks.dart';
@@ -53,11 +54,16 @@ void main() {
       // returns a real, on-disk file instead of hitting a real device.
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(docScannerChannel, (call) async {
-        if (call.method == 'getScannedDocumentAsImages') {
-          return ['test/video.mp4'];
-        }
-        return null;
-      });
+            if (call.method == 'getScannedDocumentAsImages') {
+              // A fresh copy, since the SDK deletes scans it owns on endSession.
+              final scan = File('test/video.mp4').copySync(
+                '${Directory.systemTemp.createTempSync('biometry_test_scan_').path}'
+                '/document.png',
+              );
+              return [scan.path];
+            }
+            return null;
+          });
 
       // Stub streamed requests for every v2 endpoint with a representative
       // success response. Individual tests override this locally (via a
@@ -73,8 +79,10 @@ void main() {
           );
         } else if (url == '$v2Base/documents/check') {
           return http.StreamedResponse(
-            bodyStream('{"data":{"portrait_photo":"$validPortraitPhotoBase64",'
-                '"first_name":"John","last_name":"Doe"}}'),
+            bodyStream(
+              '{"data":{"portrait_photo":"$validPortraitPhotoBase64",'
+              '"first_name":"John","last_name":"Doe"}}',
+            ),
             200,
           );
         } else if (url == '$v2Base/enrollments/face') {
@@ -122,12 +130,13 @@ void main() {
       });
 
       // Stub GET requests (getConsentApprovals)
-      when(mockHttpClient.get(any, headers: anyNamed('headers')))
-          .thenAnswer((_) async => http.Response(
-                '{"data":[{"consent_id":"consent-abc","user_id":"john-doe",'
-                '"approved_at":"2024-01-15T10:30:00Z"}]}',
-                200,
-              ));
+      when(mockHttpClient.get(any, headers: anyNamed('headers'))).thenAnswer(
+        (_) async => http.Response(
+          '{"data":[{"consent_id":"consent-abc","user_id":"john-doe",'
+          '"approved_at":"2024-01-15T10:30:00Z"}]}',
+          200,
+        ),
+      );
 
       // Now that we stubbed the sessions call, we can initialize
       biometry = await Biometry.initialize(
@@ -149,16 +158,22 @@ void main() {
       final parsed = int.parse(phraseWithLeadingZero);
       final reconstructed = parsed.toString();
 
-      expect(reconstructed, isNot(equals(phraseWithLeadingZero)),
-          reason: 'Leading zero was dropped after parsing as int');
+      expect(
+        reconstructed,
+        isNot(equals(phraseWithLeadingZero)),
+        reason: 'Leading zero was dropped after parsing as int',
+      );
     });
 
     group('initialize', () {
       test('throws when the session-start call fails', () async {
         final failingClient = MockClient();
-        when(failingClient.send(any)).thenAnswer((_) async =>
-            http.StreamedResponse(
-                bodyStream('{"error":"invalid token"}'), 401));
+        when(failingClient.send(any)).thenAnswer(
+          (_) async => http.StreamedResponse(
+            bodyStream('{"error":"invalid token"}'),
+            401,
+          ),
+        );
 
         expect(
           () => Biometry.initialize(
@@ -170,21 +185,24 @@ void main() {
         );
       });
 
-      test('throws when the response is 200 but session_id is missing',
-          () async {
-        final malformedClient = MockClient();
-        when(malformedClient.send(any)).thenAnswer(
-            (_) async => http.StreamedResponse(bodyStream('{"data":{}}'), 200));
+      test(
+        'throws when the response is 200 but session_id is missing',
+        () async {
+          final malformedClient = MockClient();
+          when(malformedClient.send(any)).thenAnswer(
+            (_) async => http.StreamedResponse(bodyStream('{"data":{}}'), 200),
+          );
 
-        expect(
-          () => Biometry.initialize(
-            token: 'test-token',
-            userId: 'john-doe',
-            client: malformedClient,
-          ),
-          throwsA(isA<Exception>()),
-        );
-      });
+          expect(
+            () => Biometry.initialize(
+              token: 'test-token',
+              userId: 'john-doe',
+              client: malformedClient,
+            ),
+            throwsA(isA<Exception>()),
+          );
+        },
+      );
     });
 
     group('endSession', () {
@@ -193,35 +211,84 @@ void main() {
         expect(response.statusCode, 200);
       });
 
-      test('includes the phone number for a SIM-swap check when provided',
-          () async {
-        http.Request? captured;
-        when(mockHttpClient.send(any)).thenAnswer((invocation) async {
-          final request = invocation.positionalArguments[0] as http.BaseRequest;
-          if (request.url.toString() == '$v2Base/sessions/session-id-123/end') {
-            captured = request as http.Request;
-            return http.StreamedResponse(bodyStream('{"meta":{}}'), 200);
-          }
-          fail('Unexpected URL call: ${request.url}');
-        });
+      test(
+        'includes the phone number for a SIM-swap check when provided',
+        () async {
+          http.Request? captured;
+          when(mockHttpClient.send(any)).thenAnswer((invocation) async {
+            final request =
+                invocation.positionalArguments[0] as http.BaseRequest;
+            if (request.url.toString() ==
+                '$v2Base/sessions/session-id-123/end') {
+              captured = request as http.Request;
+              return http.StreamedResponse(bodyStream('{"meta":{}}'), 200);
+            }
+            fail('Unexpected URL call: ${request.url}');
+          });
 
-        await biometry.endSession(phoneNumber: '+15551234567');
+          await biometry.endSession(phoneNumber: '+15551234567');
 
-        expect(captured, isNotNull);
-        final body = jsonDecode(captured!.body) as Map<String, dynamic>;
-        expect(body['phone_number'], '+15551234567');
+          expect(captured, isNotNull);
+          final body = jsonDecode(captured!.body) as Map<String, dynamic>;
+          expect(body['phone_number'], '+15551234567');
+        },
+      );
+
+      test('throws a BiometryApiException on a non-2xx status', () async {
+        when(mockHttpClient.send(any)).thenAnswer(
+          (_) async =>
+              http.StreamedResponse(bodyStream('{"error":"gone"}'), 410),
+        );
+
+        expect(
+          () => biometry.endSession(),
+          throwsA(
+            isA<BiometryApiException>().having(
+              (e) => e.statusCode,
+              'statusCode',
+              410,
+            ),
+          ),
+        );
+      });
+
+      test('deletes only the files captured during the session', () async {
+        await biometry.docAuth();
+        final portrait = File(biometry.faceImagePath!);
+
+        final tempDir = await getTemporaryDirectory();
+        final capturedVideo = File('${tempDir.path}/captured.mp4')
+          ..writeAsBytesSync([0]);
+        final unrelatedTempFile = File('${tempDir.path}/host_app_cache.bin')
+          ..writeAsBytesSync([0]);
+        final videoOutsideTemp = File(
+          '${Directory.systemTemp.createTempSync('biometry_test_ext_').path}'
+          '/gallery.mp4',
+        )..writeAsBytesSync([0]);
+
+        await biometry.livenessCheck(video: capturedVideo);
+        await biometry.livenessCheck(video: videoOutsideTemp);
+        await biometry.endSession();
+
+        expect(portrait.existsSync(), isFalse);
+        expect(biometry.faceImagePath, isNull);
+        expect(capturedVideo.existsSync(), isFalse);
+        expect(unrelatedTempFile.existsSync(), isTrue);
+        expect(videoOutsideTemp.existsSync(), isTrue);
       });
     });
 
     group('docAuth', () {
-      test('scans, verifies the document, and captures the portrait photo',
-          () async {
-        final response = await biometry.docAuth();
+      test(
+        'scans, verifies the document, and captures the portrait photo',
+        () async {
+          final response = await biometry.docAuth();
 
-        expect(response.statusCode, 200);
-        expect(biometry.faceImagePath, isNotNull);
-        expect(File(biometry.faceImagePath!).existsSync(), isTrue);
-      });
+          expect(response.statusCode, 200);
+          expect(biometry.faceImagePath, isNotNull);
+          expect(File(biometry.faceImagePath!).existsSync(), isTrue);
+        },
+      );
 
       test('sends the session ID in the multipart request field', () async {
         http.MultipartRequest? captured;
@@ -231,7 +298,8 @@ void main() {
             captured = request as http.MultipartRequest;
             return http.StreamedResponse(
               bodyStream(
-                  '{"data":{"portrait_photo":"$validPortraitPhotoBase64"}}'),
+                '{"data":{"portrait_photo":"$validPortraitPhotoBase64"}}',
+              ),
               200,
             );
           }
@@ -252,12 +320,39 @@ void main() {
           final request = invocation.positionalArguments[0] as http.BaseRequest;
           if (request.url.toString() == '$v2Base/documents/check') {
             return http.StreamedResponse(
-                bodyStream('{"error":"unprocessable"}'), 422);
+              bodyStream('{"error":"unprocessable"}'),
+              422,
+            );
           }
           fail('Unexpected URL call: ${request.url}');
         });
 
         expect(() => biometry.docAuth(), throwsA(isA<Exception>()));
+      });
+
+      test('stores the portrait in the temporary directory', () async {
+        await biometry.docAuth();
+
+        final tempDir = await getTemporaryDirectory();
+        expect(biometry.faceImagePath, startsWith(tempDir.path));
+      });
+
+      test('clears the previous portrait when a new scan has none', () async {
+        await biometry.docAuth();
+        final previous = File(biometry.faceImagePath!);
+
+        when(mockHttpClient.send(any)).thenAnswer((invocation) async {
+          final request = invocation.positionalArguments[0] as http.BaseRequest;
+          if (request.url.toString() == '$v2Base/documents/check') {
+            return http.StreamedResponse(bodyStream('{"data":{}}'), 200);
+          }
+          fail('Unexpected URL call: ${request.url}');
+        });
+        await biometry.docAuth();
+
+        expect(biometry.faceImagePath, isNull);
+        expect(previous.existsSync(), isFalse);
+        expect(() => biometry.enrolFace(), throwsA(isA<BiometryException>()));
       });
     });
 
@@ -321,29 +416,32 @@ void main() {
         expect(response.statusCode, 200);
       });
 
-      test('sends the phrase and user_id in the multipart request field',
-          () async {
-        http.MultipartRequest? captured;
-        when(mockHttpClient.send(any)).thenAnswer((invocation) async {
-          final request = invocation.positionalArguments[0] as http.BaseRequest;
-          if (request.url.toString() == '$v2Base/enrollments/voice') {
-            captured = request as http.MultipartRequest;
-            return http.StreamedResponse(
-              bodyStream('{"data":{"enrolled":true,"user_id":"john-doe"}}'),
-              200,
-            );
-          }
-          fail('Unexpected URL call: ${request.url}');
-        });
+      test(
+        'sends the phrase and user_id in the multipart request field',
+        () async {
+          http.MultipartRequest? captured;
+          when(mockHttpClient.send(any)).thenAnswer((invocation) async {
+            final request =
+                invocation.positionalArguments[0] as http.BaseRequest;
+            if (request.url.toString() == '$v2Base/enrollments/voice') {
+              captured = request as http.MultipartRequest;
+              return http.StreamedResponse(
+                bodyStream('{"data":{"enrolled":true,"user_id":"john-doe"}}'),
+                200,
+              );
+            }
+            fail('Unexpected URL call: ${request.url}');
+          });
 
-        await biometry.enrolVoice(videoFile: mockFile);
+          await biometry.enrolVoice(videoFile: mockFile);
 
-        expect(captured!.files.single.field, 'voice');
-        final requestJson =
-            jsonDecode(captured!.fields['request']!) as Map<String, dynamic>;
-        expect(requestJson['user_id'], 'john-doe');
-        expect(requestJson['phrase'], isNotEmpty);
-      });
+          expect(captured!.files.single.field, 'voice');
+          final requestJson =
+              jsonDecode(captured!.fields['request']!) as Map<String, dynamic>;
+          expect(requestJson['user_id'], 'john-doe');
+          expect(requestJson['phrase'], isNotEmpty);
+        },
+      );
 
       test('throws when the API returns a non-2xx status', () async {
         when(mockHttpClient.send(any)).thenAnswer((invocation) async {
@@ -354,8 +452,10 @@ void main() {
           fail('Unexpected URL call: ${request.url}');
         });
 
-        expect(() => biometry.enrolVoice(videoFile: mockFile),
-            throwsA(isA<Exception>()));
+        expect(
+          () => biometry.enrolVoice(videoFile: mockFile),
+          throwsA(isA<Exception>()),
+        );
       });
     });
 
@@ -364,15 +464,17 @@ void main() {
         expect(() => biometry.faceMatch(), throwsA(isA<Exception>()));
       });
 
-      test('throws when useSessionVideo is false and no video is given',
-          () async {
-        await biometry.docAuth();
+      test(
+        'throws when useSessionVideo is false and no video is given',
+        () async {
+          await biometry.docAuth();
 
-        expect(
-          () => biometry.faceMatch(useSessionVideo: false),
-          throwsA(isA<Exception>()),
-        );
-      });
+          expect(
+            () => biometry.faceMatch(useSessionVideo: false),
+            throwsA(isA<Exception>()),
+          );
+        },
+      );
 
       test('matches against the session video by default', () async {
         await biometry.docAuth();
@@ -382,35 +484,38 @@ void main() {
         expect(response.statusCode, 200);
       });
 
-      test('matches against an explicit video when useSessionVideo is false',
-          () async {
-        await biometry.docAuth();
+      test(
+        'matches against an explicit video when useSessionVideo is false',
+        () async {
+          await biometry.docAuth();
 
-        http.MultipartRequest? captured;
-        when(mockHttpClient.send(any)).thenAnswer((invocation) async {
-          final request = invocation.positionalArguments[0] as http.BaseRequest;
-          if (request.url.toString() == '$v2Base/face-match') {
-            captured = request as http.MultipartRequest;
-            return http.StreamedResponse(
-              bodyStream('{"data":{"face_recognition":{"score":0.98}}}'),
-              200,
-            );
-          }
-          fail('Unexpected URL call: ${request.url}');
-        });
+          http.MultipartRequest? captured;
+          when(mockHttpClient.send(any)).thenAnswer((invocation) async {
+            final request =
+                invocation.positionalArguments[0] as http.BaseRequest;
+            if (request.url.toString() == '$v2Base/face-match') {
+              captured = request as http.MultipartRequest;
+              return http.StreamedResponse(
+                bodyStream('{"data":{"face_recognition":{"score":0.98}}}'),
+                200,
+              );
+            }
+            fail('Unexpected URL call: ${request.url}');
+          });
 
-        final response = await biometry.faceMatch(
-          video: mockFile,
-          useSessionVideo: false,
-        );
+          final response = await biometry.faceMatch(
+            video: mockFile,
+            useSessionVideo: false,
+          );
 
-        expect(response.statusCode, 200);
-        final fields = captured!.files.map((f) => f.field).toSet();
-        expect(fields, {'reference_image', 'video'});
-        final requestJson =
-            jsonDecode(captured!.fields['request']!) as Map<String, dynamic>;
-        expect(requestJson['use_session_video'], false);
-      });
+          expect(response.statusCode, 200);
+          final fields = captured!.files.map((f) => f.field).toSet();
+          expect(fields, {'reference_image', 'video'});
+          final requestJson =
+              jsonDecode(captured!.fields['request']!) as Map<String, dynamic>;
+          expect(requestJson['use_session_video'], false);
+        },
+      );
 
       test('throws when the API returns a non-2xx status', () async {
         await biometry.docAuth();
@@ -419,7 +524,9 @@ void main() {
           final request = invocation.positionalArguments[0] as http.BaseRequest;
           if (request.url.toString() == '$v2Base/face-match') {
             return http.StreamedResponse(
-                bodyStream('{"error":"unprocessable"}'), 422);
+              bodyStream('{"error":"unprocessable"}'),
+              422,
+            );
           }
           fail('Unexpected URL call: ${request.url}');
         });
@@ -466,13 +573,17 @@ void main() {
           final request = invocation.positionalArguments[0] as http.BaseRequest;
           if (request.url.toString() == '$v2Base/liveness') {
             return http.StreamedResponse(
-                bodyStream('{"error":"unprocessable"}'), 422);
+              bodyStream('{"error":"unprocessable"}'),
+              422,
+            );
           }
           fail('Unexpected URL call: ${request.url}');
         });
 
-        expect(() => biometry.livenessCheck(video: mockFile),
-            throwsA(isA<Exception>()));
+        expect(
+          () => biometry.livenessCheck(video: mockFile),
+          throwsA(isA<Exception>()),
+        );
       });
     });
 
@@ -491,8 +602,10 @@ void main() {
           fail('Unexpected URL call: ${request.url}');
         });
 
-        expect(() => biometry.faceVerify(video: mockFile),
-            throwsA(isA<Exception>()));
+        expect(
+          () => biometry.faceVerify(video: mockFile),
+          throwsA(isA<Exception>()),
+        );
       });
     });
 
@@ -511,8 +624,10 @@ void main() {
           fail('Unexpected URL call: ${request.url}');
         });
 
-        expect(() => biometry.voiceVerify(video: mockFile),
-            throwsA(isA<Exception>()));
+        expect(
+          () => biometry.voiceVerify(video: mockFile),
+          throwsA(isA<Exception>()),
+        );
       });
     });
 
@@ -527,21 +642,44 @@ void main() {
           final request = invocation.positionalArguments[0] as http.BaseRequest;
           if (request.url.toString() == '$v2Base/deepfake/checks') {
             return http.StreamedResponse(
-                bodyStream('{"error":"unprocessable"}'), 422);
+              bodyStream('{"error":"unprocessable"}'),
+              422,
+            );
           }
           fail('Unexpected URL call: ${request.url}');
         });
 
-        expect(() => biometry.deepfakeCheck(video: mockFile),
-            throwsA(isA<Exception>()));
+        expect(
+          () => biometry.deepfakeCheck(video: mockFile),
+          throwsA(isA<Exception>()),
+        );
       });
     });
 
     group('consent', () {
       test('approveConsent records the approval', () async {
-        final response =
-            await biometry.approveConsent(consentId: 'consent-abc');
+        final response = await biometry.approveConsent(
+          consentId: 'consent-abc',
+        );
         expect(response.statusCode, 200);
+      });
+
+      test('approveConsent throws a BiometryApiException on failure', () async {
+        when(mockHttpClient.send(any)).thenAnswer(
+          (_) async =>
+              http.StreamedResponse(bodyStream('{"error":"not found"}'), 404),
+        );
+
+        expect(
+          () => biometry.approveConsent(consentId: 'consent-abc'),
+          throwsA(
+            isA<BiometryApiException>().having(
+              (e) => e.statusCode,
+              'statusCode',
+              404,
+            ),
+          ),
+        );
       });
 
       test('percent-encodes reserved characters in the consent ID', () async {
@@ -561,17 +699,14 @@ void main() {
         // A raw '/' in consentId would otherwise split into an extra path
         // segment; pathSegments decodes each segment back, so a correctly
         // encoded value still shows up as a single segment here.
-        expect(
-          capturedUri!.pathSegments,
-          [
-            'api-gateway',
-            'v2',
-            'consents',
-            'consent with/slash',
-            'approve',
-            'john-doe'
-          ],
-        );
+        expect(capturedUri!.pathSegments, [
+          'api-gateway',
+          'v2',
+          'consents',
+          'consent with/slash',
+          'approve',
+          'john-doe',
+        ]);
       });
 
       test('getConsentApprovals returns the recorded approvals', () async {
@@ -581,28 +716,35 @@ void main() {
         expect(approvals.first.consentId, 'consent-abc');
         expect(approvals.first.userId, 'john-doe');
         expect(
-            approvals.first.approvedAt, DateTime.parse('2024-01-15T10:30:00Z'));
+          approvals.first.approvedAt,
+          DateTime.parse('2024-01-15T10:30:00Z'),
+        );
       });
 
       test('getConsentApprovals throws when the API call fails', () async {
         when(mockHttpClient.get(any, headers: anyNamed('headers'))).thenAnswer(
-            (_) async => http.Response('{"error":"unauthorized"}', 401));
+          (_) async => http.Response('{"error":"unauthorized"}', 401),
+        );
 
         expect(() => biometry.getConsentApprovals(), throwsA(isA<Exception>()));
       });
 
       test('assertConsent passes when the consent has been approved', () async {
         await expectLater(
-            biometry.assertConsent(consentId: 'consent-abc'), completes);
-      });
-
-      test('assertConsent throws when the consent has not been approved',
-          () async {
-        expect(
-          () => biometry.assertConsent(consentId: 'consent-not-approved'),
-          throwsA(isA<Exception>()),
+          biometry.assertConsent(consentId: 'consent-abc'),
+          completes,
         );
       });
+
+      test(
+        'assertConsent throws when the consent has not been approved',
+        () async {
+          expect(
+            () => biometry.assertConsent(consentId: 'consent-not-approved'),
+            throwsA(isA<Exception>()),
+          );
+        },
+      );
 
       test('assertConsent reuses cached approvals on a second call', () async {
         await biometry.assertConsent(consentId: 'consent-abc');
@@ -611,9 +753,33 @@ void main() {
         // call served from the cached approvals list instead of hitting the
         // network again.
         await expectLater(
-            biometry.assertConsent(consentId: 'consent-abc'), completes);
+          biometry.assertConsent(consentId: 'consent-abc'),
+          completes,
+        );
         verify(mockHttpClient.get(any, headers: anyNamed('headers'))).called(1);
       });
+
+      test(
+        'assertConsent re-fetches when the cache lacks the consent',
+        () async {
+          await biometry.assertConsent(consentId: 'consent-abc');
+
+          when(
+            mockHttpClient.get(any, headers: anyNamed('headers')),
+          ).thenAnswer(
+            (_) async => http.Response(
+              '{"data":[{"consent_id":"consent-new","user_id":"john-doe",'
+              '"approved_at":"2024-02-01T09:00:00Z"}]}',
+              200,
+            ),
+          );
+
+          await expectLater(
+            biometry.assertConsent(consentId: 'consent-new'),
+            completes,
+          );
+        },
+      );
     });
 
     group('user consents', () {
@@ -631,14 +797,16 @@ void main() {
           puts.add(request);
           final body = jsonDecode(request.body) as Map<String, dynamic>;
           return http.StreamedResponse(
-            bodyStream(jsonEncode({
-              'data': {
-                'user_id': 'john-doe',
-                'authorization': body['authorization'] ?? false,
-                'storage': body['storage'] ?? false,
-              },
-              'meta': {},
-            })),
+            bodyStream(
+              jsonEncode({
+                'data': {
+                  'user_id': 'john-doe',
+                  'authorization': body['authorization'] ?? false,
+                  'storage': body['storage'] ?? false,
+                },
+                'meta': {},
+              }),
+            ),
             status,
           );
         });
@@ -653,9 +821,14 @@ void main() {
         expect(puts, hasLength(1));
         expect(puts.single.method, 'PUT');
         expect(puts.single.headers['Authorization'], 'Bearer test-token');
-        expect(puts.single.headers['Content-Type'], startsWith('application/json'));
-        expect(jsonDecode(puts.single.body),
-            {'authorization': true, 'storage': true});
+        expect(
+          puts.single.headers['Content-Type'],
+          startsWith('application/json'),
+        );
+        expect(jsonDecode(puts.single.body), {
+          'authorization': true,
+          'storage': true,
+        });
         expect(status.userId, 'john-doe');
         expect(status.authorization, isTrue);
         expect(status.storage, isTrue);
@@ -676,17 +849,22 @@ void main() {
         await biometry.revokeConsent();
         await biometry.revokeConsent(authorization: false);
 
-        expect(jsonDecode(puts[0].body),
-            {'authorization': false, 'storage': false});
+        expect(jsonDecode(puts[0].body), {
+          'authorization': false,
+          'storage': false,
+        });
         expect(jsonDecode(puts[1].body), {'storage': false});
       });
 
       test('give and revoke reject selecting nothing', () {
-        expect(() => biometry.giveConsent(authorization: false, storage: false),
-            throwsArgumentError);
         expect(
-            () => biometry.revokeConsent(authorization: false, storage: false),
-            throwsArgumentError);
+          () => biometry.giveConsent(authorization: false, storage: false),
+          throwsArgumentError,
+        );
+        expect(
+          () => biometry.revokeConsent(authorization: false, storage: false),
+          throwsArgumentError,
+        );
       });
 
       test('giveConsent throws when the API call fails', () async {
@@ -697,8 +875,9 @@ void main() {
 
       test('getConsentStatus returns the recorded state', () async {
         Uri? capturedUri;
-        when(mockHttpClient.get(any, headers: anyNamed('headers')))
-            .thenAnswer((invocation) async {
+        when(mockHttpClient.get(any, headers: anyNamed('headers'))).thenAnswer((
+          invocation,
+        ) async {
           capturedUri = invocation.positionalArguments[0] as Uri;
           return http.Response(
             '{"data":{"user_id":"john-doe","authorization":true,'
@@ -715,87 +894,96 @@ void main() {
         expect(status.canEnrol, isFalse);
       });
 
-      test('direct mode calls the v2 consents URL with the user id encoded',
-          () async {
-        const encodedUrl = '$v2Base/users/user%201%2F%C3%A4/consents';
-        final b = await Biometry.initialize(
-          token: 'test-token',
-          client: mockHttpClient,
-          userId: 'user 1/ä',
-        );
-        final sent = <http.Request>[];
-        when(mockHttpClient.send(any)).thenAnswer((invocation) async {
-          final request = invocation.positionalArguments[0] as http.Request;
-          sent.add(request);
-          return http.StreamedResponse(
-            bodyStream('{"data":{"user_id":"user 1/ä",'
-                '"authorization":true,"storage":true},"meta":{}}'),
-            200,
+      test(
+        'direct mode calls the v2 consents URL with the user id encoded',
+        () async {
+          const encodedUrl = '$v2Base/users/user%201%2F%C3%A4/consents';
+          final b = await Biometry.initialize(
+            token: 'test-token',
+            client: mockHttpClient,
+            userId: 'user 1/ä',
           );
-        });
-        Uri? getUri;
-        when(mockHttpClient.get(any, headers: anyNamed('headers')))
-            .thenAnswer((invocation) async {
-          getUri = invocation.positionalArguments[0] as Uri;
-          return http.Response(
-            '{"data":{"user_id":"user 1/ä","authorization":true,'
-            '"storage":true},"meta":{}}',
-            200,
-          );
-        });
+          final sent = <http.Request>[];
+          when(mockHttpClient.send(any)).thenAnswer((invocation) async {
+            final request = invocation.positionalArguments[0] as http.Request;
+            sent.add(request);
+            return http.StreamedResponse(
+              bodyStream(
+                '{"data":{"user_id":"user 1/ä",'
+                '"authorization":true,"storage":true},"meta":{}}',
+              ),
+              200,
+            );
+          });
+          Uri? getUri;
+          when(
+            mockHttpClient.get(any, headers: anyNamed('headers')),
+          ).thenAnswer((invocation) async {
+            getUri = invocation.positionalArguments[0] as Uri;
+            return http.Response(
+              '{"data":{"user_id":"user 1/ä","authorization":true,'
+              '"storage":true},"meta":{}}',
+              200,
+            );
+          });
 
-        await b.giveConsent();
-        await b.revokeConsent();
-        await b.getConsentStatus();
+          await b.giveConsent();
+          await b.revokeConsent();
+          await b.getConsentStatus();
 
-        expect(sent.map((r) => r.url.toString()), [encodedUrl, encodedUrl]);
-        expect(sent.map((r) => r.method), ['PUT', 'PUT']);
-        expect(getUri.toString(), encodedUrl);
-      });
+          expect(sent.map((r) => r.url.toString()), [encodedUrl, encodedUrl]);
+          expect(sent.map((r) => r.method), ['PUT', 'PUT']);
+          expect(getUri.toString(), encodedUrl);
+        },
+      );
 
       test('getConsentStatus throws when the API call fails', () async {
         when(mockHttpClient.get(any, headers: anyNamed('headers'))).thenAnswer(
-            (_) async => http.Response('{"error":"unauthorized"}', 401));
+          (_) async => http.Response('{"error":"unauthorized"}', 401),
+        );
 
         expect(() => biometry.getConsentStatus(), throwsA(isA<Exception>()));
       });
     });
 
     group('client app headers', () {
-      test('are sent on session start and subsequent requests when provided',
-          () async {
-        final client = MockClient();
-        http.BaseRequest? capturedRequest;
-        when(client.send(any)).thenAnswer((invocation) async {
-          final request = invocation.positionalArguments[0] as http.BaseRequest;
-          capturedRequest = request;
-          if (request.url.toString() == '$v2Base/sessions?warmup=true') {
-            return http.StreamedResponse(
-              bodyStream('{"data":{"session_id":"session-id-456"}}'),
-              200,
-            );
-          } else if (request.url.toString() == '$v2Base/liveness') {
-            return http.StreamedResponse(bodyStream('{"data":{}}'), 200);
-          }
-          fail('Unexpected URL call: ${request.url}');
-        });
+      test(
+        'are sent on session start and subsequent requests when provided',
+        () async {
+          final client = MockClient();
+          http.BaseRequest? capturedRequest;
+          when(client.send(any)).thenAnswer((invocation) async {
+            final request =
+                invocation.positionalArguments[0] as http.BaseRequest;
+            capturedRequest = request;
+            if (request.url.toString() == '$v2Base/sessions?warmup=true') {
+              return http.StreamedResponse(
+                bodyStream('{"data":{"session_id":"session-id-456"}}'),
+                200,
+              );
+            } else if (request.url.toString() == '$v2Base/liveness') {
+              return http.StreamedResponse(bodyStream('{"data":{}}'), 200);
+            }
+            fail('Unexpected URL call: ${request.url}');
+          });
 
-        final clientAppBiometry = await Biometry.initialize(
-          token: 'test-token',
-          userId: 'john-doe',
-          client: client,
-          clientAppName: 'MyApp',
-          clientAppVersion: '3.2.1',
-        );
+          final clientAppBiometry = await Biometry.initialize(
+            token: 'test-token',
+            userId: 'john-doe',
+            client: client,
+            clientAppName: 'MyApp',
+            clientAppVersion: '3.2.1',
+          );
 
-        expect(capturedRequest!.headers['X-Client-App'], 'MyApp');
-        expect(capturedRequest!.headers['X-Client-App-Version'], '3.2.1');
+          expect(capturedRequest!.headers['X-Client-App'], 'MyApp');
+          expect(capturedRequest!.headers['X-Client-App-Version'], '3.2.1');
 
-        await clientAppBiometry.livenessCheck(video: mockFile);
+          await clientAppBiometry.livenessCheck(video: mockFile);
 
-        expect(capturedRequest!.headers['X-Client-App'], 'MyApp');
-        expect(capturedRequest!.headers['X-Client-App-Version'], '3.2.1');
-      });
+          expect(capturedRequest!.headers['X-Client-App'], 'MyApp');
+          expect(capturedRequest!.headers['X-Client-App-Version'], '3.2.1');
+        },
+      );
 
       test('are omitted when not provided', () async {
         http.BaseRequest? captured;
@@ -827,8 +1015,9 @@ void main() {
               : '{"data":{}}';
           return http.StreamedResponse(bodyStream(body), 200);
         });
-        when(client.get(any, headers: anyNamed('headers'))).thenAnswer(
-            (_) async => http.Response('{"data":[]}', 200));
+        when(
+          client.get(any, headers: anyNamed('headers')),
+        ).thenAnswer((_) async => http.Response('{"data":[]}', 200));
 
         final direct = await Biometry.initialize(
           token: 'test-token',
@@ -845,11 +1034,10 @@ void main() {
         for (final r in requests) {
           expect(r.headers['Authorization'], 'Bearer test-token');
         }
-        final getCall =
-            verify(client.get(captureAny, headers: captureAnyNamed('headers')))
-                .captured;
-        expect(getCall[0].toString(),
-            '$v2Base/consents/my-approvals/john-doe');
+        final getCall = verify(
+          client.get(captureAny, headers: captureAnyNamed('headers')),
+        ).captured;
+        expect(getCall[0].toString(), '$v2Base/consents/my-approvals/john-doe');
         expect(getCall[1], {'Authorization': 'Bearer test-token'});
       });
 
@@ -863,12 +1051,13 @@ void main() {
           final body = path.endsWith('/sessions')
               ? '{"data":{"session_id":"s-1"}}'
               : path.endsWith('/documents/check')
-                  ? '{"data":{"portrait_photo":"$validPortraitPhotoBase64"}}'
-                  : '{"data":{}}';
+              ? '{"data":{"portrait_photo":"$validPortraitPhotoBase64"}}'
+              : '{"data":{}}';
           return http.StreamedResponse(bodyStream(body), 200);
         });
-        when(client.get(any, headers: anyNamed('headers'))).thenAnswer(
-            (_) async => http.Response('{"data":[]}', 200));
+        when(
+          client.get(any, headers: anyNamed('headers')),
+        ).thenAnswer((_) async => http.Response('{"data":[]}', 200));
 
         final direct = await Biometry.initialize(
           token: 'test-token',
@@ -901,111 +1090,122 @@ void main() {
           '$v2Base/sessions/s-1/end',
         ]);
         expect(
-            verify(client.get(captureAny, headers: anyNamed('headers')))
-                .captured
-                .single
-                .toString(),
-            '$v2Base/consents/my-approvals/john-doe');
+          verify(
+            client.get(captureAny, headers: anyNamed('headers')),
+          ).captured.single.toString(),
+          '$v2Base/consents/my-approvals/john-doe',
+        );
       });
 
-      test('ignores paths, even invalid ones, with a debugPrint warning',
-          () async {
-        final printed = <String>[];
-        final originalDebugPrint = debugPrint;
-        debugPrint = (String? message, {int? wrapWidth}) {
-          if (message != null) printed.add(message);
-        };
-        addTearDown(() => debugPrint = originalDebugPrint);
+      test(
+        'ignores paths, even invalid ones, with a debugPrint warning',
+        () async {
+          final printed = <String>[];
+          final originalDebugPrint = debugPrint;
+          debugPrint = (String? message, {int? wrapWidth}) {
+            if (message != null) printed.add(message);
+          };
+          addTearDown(() => debugPrint = originalDebugPrint);
 
-        final direct = await Biometry.initialize(
-          token: 'test-token',
-          userId: 'john-doe',
-          paths: const {
-            ProxyOperation.liveness: 'not-a-path',
-            ProxyOperation.startSession: '/start',
-          },
-          client: mockHttpClient,
-        );
-        await direct.livenessCheck(video: mockFile);
+          final direct = await Biometry.initialize(
+            token: 'test-token',
+            userId: 'john-doe',
+            paths: const {
+              ProxyOperation.liveness: 'not-a-path',
+              ProxyOperation.startSession: '/start',
+            },
+            client: mockHttpClient,
+          );
+          await direct.livenessCheck(video: mockFile);
 
-        expect(
-            printed.where(
-                (m) => m.contains('paths only apply with baseUrl')),
-            hasLength(1));
-        final urls = verify(mockHttpClient.send(captureAny))
-            .captured
-            .map((r) => (r as http.BaseRequest).url.toString())
-            .toList();
-        expect(urls.sublist(urls.length - 2),
-            ['$v2Base/sessions?warmup=true', '$v2Base/liveness']);
-      });
+          expect(
+            printed.where((m) => m.contains('paths only apply with baseUrl')),
+            hasLength(1),
+          );
+          final urls = verify(mockHttpClient.send(captureAny)).captured
+              .map((r) => (r as http.BaseRequest).url.toString())
+              .toList();
+          expect(urls.sublist(urls.length - 2), [
+            '$v2Base/sessions?warmup=true',
+            '$v2Base/liveness',
+          ]);
+        },
+      );
 
-      test('throws ArgumentError when there is no token and no baseUrl',
-          () async {
-        final client = MockClient();
-        await expectLater(
-          Biometry.initialize(userId: 'john-doe', client: client),
-          throwsA(isA<ArgumentError>()),
-        );
-        await expectLater(
-          Biometry.initialize(token: '', userId: 'john-doe', client: client),
-          throwsA(isA<ArgumentError>()),
-        );
-        verifyNever(client.send(any));
-      });
+      test(
+        'throws ArgumentError when there is no token and no baseUrl',
+        () async {
+          final client = MockClient();
+          await expectLater(
+            Biometry.initialize(userId: 'john-doe', client: client),
+            throwsA(isA<ArgumentError>()),
+          );
+          await expectLater(
+            Biometry.initialize(token: '', userId: 'john-doe', client: client),
+            throwsA(isA<ArgumentError>()),
+          );
+          verifyNever(client.send(any));
+        },
+      );
 
-      test('ignores headers and headersProvider, with a debugPrint warning',
-          () async {
-        final printed = <String>[];
-        final originalDebugPrint = debugPrint;
-        debugPrint = (String? message, {int? wrapWidth}) {
-          if (message != null) printed.add(message);
-        };
-        addTearDown(() => debugPrint = originalDebugPrint);
+      test(
+        'ignores headers and headersProvider, with a debugPrint warning',
+        () async {
+          final printed = <String>[];
+          final originalDebugPrint = debugPrint;
+          debugPrint = (String? message, {int? wrapWidth}) {
+            if (message != null) printed.add(message);
+          };
+          addTearDown(() => debugPrint = originalDebugPrint);
 
-        final requests = <http.BaseRequest>[];
-        final client = MockClient();
-        when(client.send(any)).thenAnswer((invocation) async {
-          final request = invocation.positionalArguments[0] as http.BaseRequest;
-          requests.add(request);
-          final body = request.url.path.endsWith('/sessions')
-              ? '{"data":{"session_id":"s-1"}}'
-              : '{"data":{}}';
-          return http.StreamedResponse(bodyStream(body), 200);
-        });
-        when(client.get(any, headers: anyNamed('headers'))).thenAnswer(
-            (_) async => http.Response('{"data":[]}', 200));
-        var providerCalls = 0;
+          final requests = <http.BaseRequest>[];
+          final client = MockClient();
+          when(client.send(any)).thenAnswer((invocation) async {
+            final request =
+                invocation.positionalArguments[0] as http.BaseRequest;
+            requests.add(request);
+            final body = request.url.path.endsWith('/sessions')
+                ? '{"data":{"session_id":"s-1"}}'
+                : '{"data":{}}';
+            return http.StreamedResponse(bodyStream(body), 200);
+          });
+          when(
+            client.get(any, headers: anyNamed('headers')),
+          ).thenAnswer((_) async => http.Response('{"data":[]}', 200));
+          var providerCalls = 0;
 
-        final direct = await Biometry.initialize(
-          token: 'test-token',
-          userId: 'john-doe',
-          headers: {'Authorization': 'Bearer app-jwt', 'X-App': '1'},
-          headersProvider: () {
-            providerCalls++;
-            return {'X-Provided': '1'};
-          },
-          client: client,
-        );
-        await direct.livenessCheck(video: mockFile);
-        await direct.getConsentApprovals();
+          final direct = await Biometry.initialize(
+            token: 'test-token',
+            userId: 'john-doe',
+            headers: {'Authorization': 'Bearer app-jwt', 'X-App': '1'},
+            headersProvider: () {
+              providerCalls++;
+              return {'X-Provided': '1'};
+            },
+            client: client,
+          );
+          await direct.livenessCheck(video: mockFile);
+          await direct.getConsentApprovals();
 
-        expect(
+          expect(
             printed.where((m) => m.contains('only apply with baseUrl')),
-            hasLength(1));
-        expect(providerCalls, 0);
-        for (final r in requests) {
-          expect(r.url.toString(), startsWith(v2Base));
-          expect(r.headers['Authorization'], 'Bearer test-token');
-          expect(r.headers.containsKey('X-App'), isFalse);
-          expect(r.headers.containsKey('X-Provided'), isFalse);
-        }
-        final getHeaders = verify(
-                client.get(any, headers: captureAnyNamed('headers')))
-            .captured
-            .single as Map<String, String>;
-        expect(getHeaders, {'Authorization': 'Bearer test-token'});
-      });
+            hasLength(1),
+          );
+          expect(providerCalls, 0);
+          for (final r in requests) {
+            expect(r.url.toString(), startsWith(v2Base));
+            expect(r.headers['Authorization'], 'Bearer test-token');
+            expect(r.headers.containsKey('X-App'), isFalse);
+            expect(r.headers.containsKey('X-Provided'), isFalse);
+          }
+          final getHeaders =
+              verify(
+                    client.get(any, headers: captureAnyNamed('headers')),
+                  ).captured.single
+                  as Map<String, String>;
+          expect(getHeaders, {'Authorization': 'Bearer test-token'});
+        },
+      );
 
       test('does not warn without headers in direct mode', () async {
         final printed = <String>[];
@@ -1021,23 +1221,27 @@ void main() {
           headers: const {},
           client: mockHttpClient,
         );
-        expect(printed.where((m) => m.contains('only apply with baseUrl')),
-            isEmpty);
-      });
-
-      test('fullName is optional, deprecated and kept on the instance',
-          () async {
-        // ignore: deprecated_member_use_from_same_package
-        expect(biometry.fullName, 'John Doe');
-
-        final noName = await Biometry.initialize(
-          token: 'test-token',
-          userId: 'john-doe',
-          client: mockHttpClient,
+        expect(
+          printed.where((m) => m.contains('only apply with baseUrl')),
+          isEmpty,
         );
-        // ignore: deprecated_member_use_from_same_package
-        expect(noName.fullName, '');
       });
+
+      test(
+        'fullName is optional, deprecated and kept on the instance',
+        () async {
+          // ignore: deprecated_member_use_from_same_package
+          expect(biometry.fullName, 'John Doe');
+
+          final noName = await Biometry.initialize(
+            token: 'test-token',
+            userId: 'john-doe',
+            client: mockHttpClient,
+          );
+          // ignore: deprecated_member_use_from_same_package
+          expect(noName.fullName, '');
+        },
+      );
     });
 
     group('proxy mode (baseUrl)', () {
@@ -1058,90 +1262,106 @@ void main() {
           }
           if (request.url.query == 'warmup=true') {
             return http.StreamedResponse(
-                bodyStream('{"data":{"session_id":"s-proxy"}}'), 200);
+              bodyStream('{"data":{"session_id":"s-proxy"}}'),
+              200,
+            );
           }
           if (request.url.path.endsWith('/documents/check')) {
             return http.StreamedResponse(
-                bodyStream(
-                    '{"data":{"portrait_photo":"$validPortraitPhotoBase64"}}'),
-                200);
+              bodyStream(
+                '{"data":{"portrait_photo":"$validPortraitPhotoBase64"}}',
+              ),
+              200,
+            );
           }
           if (url.startsWith('$proxy/')) {
             return http.StreamedResponse(bodyStream('{"data":{}}'), 200);
           }
           fail('Request left the proxy: $url');
         });
-        when(client.get(any, headers: anyNamed('headers'))).thenAnswer(
-            (_) async => http.Response('{"data":[]}', 200));
+        when(
+          client.get(any, headers: anyNamed('headers')),
+        ).thenAnswer((_) async => http.Response('{"data":[]}', 200));
       });
 
-      test('sends every request to baseUrl with no Authorization header',
-          () async {
-        final b = await Biometry.initialize(
-          baseUrl: proxy,
-          userId: 'john-doe',
-          client: client,
-        );
-        expect(b.sessionId, 's-proxy');
-
-        await b.livenessCheck(video: mockFile);
-        await b.faceVerify(video: mockFile);
-        await b.approveConsent(consentId: 'consent-abc');
-        await b.endSession();
-        await b.getConsentApprovals();
-
-        expect(requests.map((r) => r.url.toString()), [
-          '$proxy/sessions?warmup=true',
-          '$proxy/liveness',
-          '$proxy/face-verify',
-          '$proxy/consents/consent-abc/approve/john-doe',
-          '$proxy/sessions/s-proxy/end',
-        ]);
-        for (final r in requests) {
-          expect(r.headers.containsKey('Authorization'), isFalse,
-              reason: '${r.url} must not carry an Authorization header');
-        }
-        final getCall =
-            verify(client.get(captureAny, headers: captureAnyNamed('headers')))
-                .captured;
-        expect(getCall[0].toString(),
-            '$proxy/consents/my-approvals/john-doe');
-        expect((getCall[1] as Map).containsKey('Authorization'), isFalse);
-      });
-
-      test('consent methods throw StateError without sending a request',
-          () async {
-        final b = await Biometry.initialize(
-          baseUrl: proxy,
-          userId: 'john-doe',
-          client: client,
-        );
-        requests.clear();
-        clearInteractions(client);
-
-        final calls = <String, Future<ConsentStatus> Function()>{
-          'giveConsent': b.giveConsent,
-          'revokeConsent': b.revokeConsent,
-          'getConsentStatus': b.getConsentStatus,
-        };
-        for (final entry in calls.entries) {
-          await expectLater(
-            entry.value(),
-            throwsA(isA<StateError>().having(
-              (e) => e.message,
-              'message',
-              allOf(
-                startsWith('${entry.key} is not available in proxy mode'),
-                contains('POST /onboarding/consent'),
-              ),
-            )),
+      test(
+        'sends every request to baseUrl with no Authorization header',
+        () async {
+          final b = await Biometry.initialize(
+            baseUrl: proxy,
+            userId: 'john-doe',
+            client: client,
           );
-        }
+          expect(b.sessionId, 's-proxy');
 
-        expect(requests, isEmpty);
-        verifyNever(client.send(any));
-        verifyNever(client.get(any, headers: anyNamed('headers')));
-      });
+          await b.livenessCheck(video: mockFile);
+          await b.faceVerify(video: mockFile);
+          await b.approveConsent(consentId: 'consent-abc');
+          await b.endSession();
+          await b.getConsentApprovals();
+
+          expect(requests.map((r) => r.url.toString()), [
+            '$proxy/sessions?warmup=true',
+            '$proxy/liveness',
+            '$proxy/face-verify',
+            '$proxy/consents/consent-abc/approve/john-doe',
+            '$proxy/sessions/s-proxy/end',
+          ]);
+          for (final r in requests) {
+            expect(
+              r.headers.containsKey('Authorization'),
+              isFalse,
+              reason: '${r.url} must not carry an Authorization header',
+            );
+          }
+          final getCall = verify(
+            client.get(captureAny, headers: captureAnyNamed('headers')),
+          ).captured;
+          expect(
+            getCall[0].toString(),
+            '$proxy/consents/my-approvals/john-doe',
+          );
+          expect((getCall[1] as Map).containsKey('Authorization'), isFalse);
+        },
+      );
+
+      test(
+        'consent methods throw StateError without sending a request',
+        () async {
+          final b = await Biometry.initialize(
+            baseUrl: proxy,
+            userId: 'john-doe',
+            client: client,
+          );
+          requests.clear();
+          clearInteractions(client);
+
+          final calls = <String, Future<ConsentStatus> Function()>{
+            'giveConsent': b.giveConsent,
+            'revokeConsent': b.revokeConsent,
+            'getConsentStatus': b.getConsentStatus,
+          };
+          for (final entry in calls.entries) {
+            await expectLater(
+              entry.value(),
+              throwsA(
+                isA<StateError>().having(
+                  (e) => e.message,
+                  'message',
+                  allOf(
+                    startsWith('${entry.key} is not available in proxy mode'),
+                    contains('POST /onboarding/consent'),
+                  ),
+                ),
+              ),
+            );
+          }
+
+          expect(requests, isEmpty);
+          verifyNever(client.send(any));
+          verifyNever(client.get(any, headers: anyNamed('headers')));
+        },
+      );
 
       test('consent methods throw StateError even with a token', () async {
         final b = await Biometry.initialize(
@@ -1169,43 +1389,57 @@ void main() {
         await b.livenessCheck(video: mockFile);
         await b.getConsentApprovals();
 
-        expect(requests.first.url.toString(), '$proxy/sessions?warmup=true',
-            reason: 'trailing slash on baseUrl is dropped');
+        expect(
+          requests.first.url.toString(),
+          '$proxy/sessions?warmup=true',
+          reason: 'trailing slash on baseUrl is dropped',
+        );
         for (final r in requests) {
           expect(r.headers['X-App-Session'], 'app-session-1');
           expect(r.headers['X-Client-App'], 'MyApp');
           expect(r.headers.containsKey('Authorization'), isFalse);
         }
-        final getHeaders = verify(
-                client.get(any, headers: captureAnyNamed('headers')))
-            .captured
-            .single as Map<String, String>;
+        final getHeaders =
+            verify(
+                  client.get(any, headers: captureAnyNamed('headers')),
+                ).captured.single
+                as Map<String, String>;
         expect(getHeaders['X-App-Session'], 'app-session-1');
       });
 
-      test('headersProvider is called before every request, after headers',
-          () async {
-        var calls = 0;
-        final b = await Biometry.initialize(
-          baseUrl: proxy,
-          userId: 'john-doe',
-          headers: {'Authorization': 'Bearer static', 'X-Static': 's'},
-          headersProvider: () async => {'authorization': 'Bearer jwt-${++calls}'},
-          client: client,
-        );
-        await b.livenessCheck(video: mockFile);
-        await b.getConsentApprovals();
+      test(
+        'headersProvider is called before every request, after headers',
+        () async {
+          var calls = 0;
+          final b = await Biometry.initialize(
+            baseUrl: proxy,
+            userId: 'john-doe',
+            headers: {'Authorization': 'Bearer static', 'X-Static': 's'},
+            headersProvider: () async => {
+              'authorization': 'Bearer jwt-${++calls}',
+            },
+            client: client,
+          );
+          await b.livenessCheck(video: mockFile);
+          await b.getConsentApprovals();
 
-        expect(calls, 3);
-        expect(requests.map((r) => r.headers['Authorization']),
-            ['Bearer jwt-1', 'Bearer jwt-2']);
-        expect(requests.every((r) => r.headers['X-Static'] == 's'), isTrue);
-        final getHeaders = verify(
-                client.get(any, headers: captureAnyNamed('headers')))
-            .captured
-            .single as Map<String, String>;
-        expect(getHeaders, {'X-Static': 's', 'authorization': 'Bearer jwt-3'});
-      });
+          expect(calls, 3);
+          expect(requests.map((r) => r.headers['Authorization']), [
+            'Bearer jwt-1',
+            'Bearer jwt-2',
+          ]);
+          expect(requests.every((r) => r.headers['X-Static'] == 's'), isTrue);
+          final getHeaders =
+              verify(
+                    client.get(any, headers: captureAnyNamed('headers')),
+                  ).captured.single
+                  as Map<String, String>;
+          expect(getHeaders, {
+            'X-Static': 's',
+            'authorization': 'Bearer jwt-3',
+          });
+        },
+      );
 
       test('a synchronous headersProvider works too', () async {
         await Biometry.initialize(
@@ -1217,8 +1451,7 @@ void main() {
         expect(requests.single.headers['X-App-Session'], 'sync');
       });
 
-      test('a custom Authorization header replaces the token header',
-          () async {
+      test('a custom Authorization header replaces the token header', () async {
         final b = await Biometry.initialize(
           token: 'project-token',
           baseUrl: proxy,
@@ -1230,10 +1463,11 @@ void main() {
 
         final r = requests.single;
         expect(r.headers['Authorization'], 'Bearer app-user-jwt');
-        final getHeaders = verify(
-                client.get(any, headers: captureAnyNamed('headers')))
-            .captured
-            .single as Map<String, String>;
+        final getHeaders =
+            verify(
+                  client.get(any, headers: captureAnyNamed('headers')),
+                ).captured.single
+                as Map<String, String>;
         expect(getHeaders, {'authorization': 'Bearer app-user-jwt'});
       });
 
@@ -1245,7 +1479,10 @@ void main() {
           client: client,
         );
         expect(requests.single.url.toString(), '$proxy/sessions?warmup=true');
-        expect(requests.single.headers['Authorization'], 'Bearer project-token');
+        expect(
+          requests.single.headers['Authorization'],
+          'Bearer project-token',
+        );
       });
 
       test('uses the v2 paths without the /api-gateway/v2 prefix', () async {
@@ -1280,49 +1517,53 @@ void main() {
           '$proxy/sessions/s-proxy/end',
         ]);
         expect(
-            verify(client.get(captureAny, headers: anyNamed('headers')))
-                .captured
-                .single
-                .toString(),
-            '$proxy/consents/my-approvals/john-doe');
+          verify(
+            client.get(captureAny, headers: anyNamed('headers')),
+          ).captured.single.toString(),
+          '$proxy/consents/my-approvals/john-doe',
+        );
       });
 
       test('defaultProxyPaths covers every operation', () {
-        expect(Biometry.defaultProxyPaths.keys.toSet(),
-            ProxyOperation.values.toSet());
-      });
-
-      test('paths overrides some routes and fills placeholders encoded',
-          () async {
-        final b = await Biometry.initialize(
-          baseUrl: proxy,
-          userId: 'john doe@x',
-          paths: const {
-            ProxyOperation.startSession: '/start',
-            ProxyOperation.endSession: '/s/{session_id}/finish',
-            ProxyOperation.approveConsent: '/users/{user_id}/ok/{consent_id}',
-            ProxyOperation.getConsentApprovals: '/users/{user_id}/consents',
-          },
-          client: client,
-        );
-        await b.livenessCheck(video: mockFile);
-        await b.approveConsent(consentId: 'consent a/b');
-        await b.endSession();
-        await b.getConsentApprovals();
-
-        expect(requests.map((r) => r.url.toString()), [
-          '$proxy/start?warmup=true',
-          '$proxy/liveness',
-          '$proxy/users/john%20doe%40x/ok/consent%20a%2Fb',
-          '$proxy/s/s-proxy/finish',
-        ]);
         expect(
-            verify(client.get(captureAny, headers: anyNamed('headers')))
-                .captured
-                .single
-                .toString(),
-            '$proxy/users/john%20doe%40x/consents');
+          Biometry.defaultProxyPaths.keys.toSet(),
+          ProxyOperation.values.toSet(),
+        );
       });
+
+      test(
+        'paths overrides some routes and fills placeholders encoded',
+        () async {
+          final b = await Biometry.initialize(
+            baseUrl: proxy,
+            userId: 'john doe@x',
+            paths: const {
+              ProxyOperation.startSession: '/start',
+              ProxyOperation.endSession: '/s/{session_id}/finish',
+              ProxyOperation.approveConsent: '/users/{user_id}/ok/{consent_id}',
+              ProxyOperation.getConsentApprovals: '/users/{user_id}/consents',
+            },
+            client: client,
+          );
+          await b.livenessCheck(video: mockFile);
+          await b.approveConsent(consentId: 'consent a/b');
+          await b.endSession();
+          await b.getConsentApprovals();
+
+          expect(requests.map((r) => r.url.toString()), [
+            '$proxy/start?warmup=true',
+            '$proxy/liveness',
+            '$proxy/users/john%20doe%40x/ok/consent%20a%2Fb',
+            '$proxy/s/s-proxy/finish',
+          ]);
+          expect(
+            verify(
+              client.get(captureAny, headers: anyNamed('headers')),
+            ).captured.single.toString(),
+            '$proxy/users/john%20doe%40x/consents',
+          );
+        },
+      );
 
       test('rejects invalid paths before any request', () async {
         const bad = <ProxyOperation, String>{
@@ -1341,8 +1582,10 @@ void main() {
         final cases = [
           ...bad.entries,
           ...badEndSession.map((p) => MapEntry(ProxyOperation.endSession, p)),
-          const MapEntry(ProxyOperation.approveConsent,
-              '/consents/{consent_id}/approve'),
+          const MapEntry(
+            ProxyOperation.approveConsent,
+            '/consents/{consent_id}/approve',
+          ),
         ];
         for (final c in cases) {
           await expectLater(
@@ -1352,10 +1595,15 @@ void main() {
               paths: {c.key: c.value},
               client: client,
             ),
-            throwsA(isA<ArgumentError>()
-                .having((e) => e.name, 'name',
-                    'paths[ProxyOperation.${c.key.name}]')
-                .having((e) => e.invalidValue, 'invalidValue', c.value)),
+            throwsA(
+              isA<ArgumentError>()
+                  .having(
+                    (e) => e.name,
+                    'name',
+                    'paths[ProxyOperation.${c.key.name}]',
+                  )
+                  .having((e) => e.invalidValue, 'invalidValue', c.value),
+            ),
             reason: '${c.key.name}: ${c.value}',
           );
         }
@@ -1391,8 +1639,13 @@ void main() {
           ]) {
             await expectLater(
               Biometry.initialize(baseUrl: bad, userId: 'u', client: client),
-              throwsA(isA<ArgumentError>().having(
-                  (e) => e.message, 'message', contains('https'))),
+              throwsA(
+                isA<ArgumentError>().having(
+                  (e) => e.message,
+                  'message',
+                  contains('https'),
+                ),
+              ),
               reason: bad,
             );
           }
@@ -1402,20 +1655,34 @@ void main() {
             'http://127.0.0.1:8787',
             'http://[::1]:8787',
           ]) {
-            when(client.send(any)).thenAnswer((_) async => http.StreamedResponse(
-                bodyStream('{"data":{"session_id":"s-local"}}'), 200));
+            when(client.send(any)).thenAnswer(
+              (_) async => http.StreamedResponse(
+                bodyStream('{"data":{"session_id":"s-local"}}'),
+                200,
+              ),
+            );
             final biometry = await Biometry.initialize(
-                baseUrl: ok, userId: 'u', client: client);
+              baseUrl: ok,
+              userId: 'u',
+              client: client,
+            );
             expect(biometry.sessionId, 's-local', reason: ok);
           }
         });
 
         test('debug builds accept any http address', () async {
           Biometry.debugReleaseModeOverride = false;
-          when(client.send(any)).thenAnswer((_) async => http.StreamedResponse(
-              bodyStream('{"data":{"session_id":"s-emulator"}}'), 200));
+          when(client.send(any)).thenAnswer(
+            (_) async => http.StreamedResponse(
+              bodyStream('{"data":{"session_id":"s-emulator"}}'),
+              200,
+            ),
+          );
           final biometry = await Biometry.initialize(
-              baseUrl: 'http://10.0.2.2:8787', userId: 'u', client: client);
+            baseUrl: 'http://10.0.2.2:8787',
+            userId: 'u',
+            client: client,
+          );
           expect(biometry.sessionId, 's-emulator');
         });
       });
@@ -1433,8 +1700,11 @@ void main() {
 
         expect(words, hasLength(7));
         for (final word in words) {
-          expect(validWords.contains(word), isTrue,
-              reason: '"$word" is not a valid phrase word');
+          expect(
+            validWords.contains(word),
+            isTrue,
+            reason: '"$word" is not a valid phrase word',
+          );
         }
       });
 
@@ -1444,8 +1714,11 @@ void main() {
         final digits = biometry.phraseAsIntList.split(', ');
 
         expect(digits, hasLength(7));
-        expect(digits.toSet(), hasLength(7),
-            reason: 'Phrase digits should all be unique');
+        expect(
+          digits.toSet(),
+          hasLength(7),
+          reason: 'Phrase digits should all be unique',
+        );
         expect(digits, isNot(contains('0')));
       });
     });
@@ -1489,82 +1762,96 @@ void main() {
         expect(biometry.phrase, '48719352');
       });
 
-      test('resetPhrase forgets the challenge, so initialize() generates again',
-          () async {
-        Biometry.setChallenge('48719352');
-        // ignore: deprecated_member_use_from_same_package
-        Biometry.resetPhrase();
+      test(
+        'resetPhrase forgets the challenge, so initialize() generates again',
+        () async {
+          Biometry.setChallenge('48719352');
+          // ignore: deprecated_member_use_from_same_package
+          Biometry.resetPhrase();
 
-        final fresh = await Biometry.initialize(
-          token: 'test-token',
-          client: mockHttpClient,
-          userId: 'john-doe',
-        );
+          final fresh = await Biometry.initialize(
+            token: 'test-token',
+            client: mockHttpClient,
+            userId: 'john-doe',
+          );
 
-        expect(fresh.phrase, isNot('48719352'));
-        expect(fresh.phrase, matches(RegExp(r'^[1-9]{7}$')));
-      });
+          expect(fresh.phrase, isNot('48719352'));
+          expect(fresh.phrase, matches(RegExp(r'^[1-9]{7}$')));
+        },
+      );
 
-      test('clearChallenge forgets the challenge, so initialize() generates again',
-          () async {
-        Biometry.setChallenge('48719352');
-        Biometry.clearChallenge();
-        expect(biometry.phrase, isEmpty);
+      test(
+        'clearChallenge forgets the challenge, so initialize() generates again',
+        () async {
+          Biometry.setChallenge('48719352');
+          Biometry.clearChallenge();
+          expect(biometry.phrase, isEmpty);
 
-        final fresh = await Biometry.initialize(
-          token: 'test-token',
-          client: mockHttpClient,
-          userId: 'john-doe',
-        );
+          final fresh = await Biometry.initialize(
+            token: 'test-token',
+            client: mockHttpClient,
+            userId: 'john-doe',
+          );
 
-        expect(fresh.phrase, matches(RegExp(r'^[1-9]{7}$')));
-      });
+          expect(fresh.phrase, matches(RegExp(r'^[1-9]{7}$')));
+        },
+      );
 
-      test('the challenge stays set across liveness then voice verify', () async {
-        when(mockHttpClient.send(any)).thenAnswer(
-            (_) async => http.StreamedResponse(bodyStream('{"data":{}}'), 200));
+      test(
+        'the challenge stays set across liveness then voice verify',
+        () async {
+          when(mockHttpClient.send(any)).thenAnswer(
+            (_) async => http.StreamedResponse(bodyStream('{"data":{}}'), 200),
+          );
 
-        Biometry.setChallenge('48719352');
-        await biometry.livenessCheck(video: mockFile);
-        await biometry.voiceVerify(video: mockFile);
+          Biometry.setChallenge('48719352');
+          await biometry.livenessCheck(video: mockFile);
+          await biometry.voiceVerify(video: mockFile);
 
-        expect(biometry.phrase, '48719352');
-      });
+          expect(biometry.phrase, '48719352');
+        },
+      );
 
       test('challengeWords spells out a challenge without an instance', () {
-        expect(Biometry.challengeWords('48719352'),
-            'Four Eight Seven One Nine Three Five Two');
-        expect(Biometry.challengeWords('0712845'),
-            'Zero Seven One Two Eight Four Five');
+        expect(
+          Biometry.challengeWords('48719352'),
+          'Four Eight Seven One Nine Three Five Two',
+        );
+        expect(
+          Biometry.challengeWords('0712845'),
+          'Zero Seven One Two Eight Four Five',
+        );
         expect(() => Biometry.challengeWords('123'), throwsArgumentError);
         expect(() => Biometry.challengeWords('1234 5678'), throwsArgumentError);
       });
 
-      test('sends the challenge as the phrase on liveness, face and voice verify',
-          () async {
-        final sentPhrases = <String, String>{};
-        when(mockHttpClient.send(any)).thenAnswer((invocation) async {
-          final request =
-              invocation.positionalArguments[0] as http.MultipartRequest;
-          final requestJson =
-              jsonDecode(request.fields['request']!) as Map<String, dynamic>;
-          sentPhrases[request.url.path.split('/').last] =
-              requestJson['phrase'] as String;
-          return http.StreamedResponse(bodyStream('{"data":{}}'), 200);
-        });
+      test(
+        'sends the challenge as the phrase on liveness, face and voice verify',
+        () async {
+          final sentPhrases = <String, String>{};
+          when(mockHttpClient.send(any)).thenAnswer((invocation) async {
+            final request =
+                invocation.positionalArguments[0] as http.MultipartRequest;
+            final requestJson =
+                jsonDecode(request.fields['request']!) as Map<String, dynamic>;
+            sentPhrases[request.url.path.split('/').last] =
+                requestJson['phrase'] as String;
+            return http.StreamedResponse(bodyStream('{"data":{}}'), 200);
+          });
 
-        Biometry.setChallenge('9305718');
-        await biometry.livenessCheck(video: mockFile);
-        await biometry.faceVerify(video: mockFile);
-        await biometry.voiceVerify(video: mockFile);
+          Biometry.setChallenge('9305718');
+          await biometry.livenessCheck(video: mockFile);
+          await biometry.faceVerify(video: mockFile);
+          await biometry.voiceVerify(video: mockFile);
 
-        const expected = 'Nine Three Zero Five Seven One Eight';
-        expect(sentPhrases, {
-          'liveness': expected,
-          'face-verify': expected,
-          'voice-verify': expected,
-        });
-      });
+          const expected = 'Nine Three Zero Five Seven One Eight';
+          expect(sentPhrases, {
+            'liveness': expected,
+            'face-verify': expected,
+            'voice-verify': expected,
+          });
+        },
+      );
 
       group('after clearChallenge', () {
         setUp(Biometry.clearChallenge);
@@ -1576,41 +1863,50 @@ void main() {
         test('livenessCheck throws without sending a request', () async {
           clearInteractions(mockHttpClient);
           await expectLater(
-              biometry.livenessCheck(video: mockFile), throwsStateError);
+            biometry.livenessCheck(video: mockFile),
+            throwsStateError,
+          );
           verifyNever(mockHttpClient.send(any));
         });
 
         test('enrolVoice throws without sending a request', () async {
           clearInteractions(mockHttpClient);
           await expectLater(
-              biometry.enrolVoice(videoFile: mockFile), throwsStateError);
+            biometry.enrolVoice(videoFile: mockFile),
+            throwsStateError,
+          );
           verifyNever(mockHttpClient.send(any));
         });
 
         test('voiceVerify throws without sending a request', () async {
           clearInteractions(mockHttpClient);
           await expectLater(
-              biometry.voiceVerify(video: mockFile), throwsStateError);
+            biometry.voiceVerify(video: mockFile),
+            throwsStateError,
+          );
           verifyNever(mockHttpClient.send(any));
         });
 
-        test('faceVerify needs no challenge and sends an empty phrase',
-            () async {
-          String? sentPhrase;
-          when(mockHttpClient.send(any)).thenAnswer((invocation) async {
-            final request =
-                invocation.positionalArguments[0] as http.MultipartRequest;
-            final requestJson =
-                jsonDecode(request.fields['request']!) as Map<String, dynamic>;
-            sentPhrase = requestJson['phrase'] as String;
-            return http.StreamedResponse(bodyStream('{"data":{}}'), 200);
-          });
+        test(
+          'faceVerify needs no challenge and sends an empty phrase',
+          () async {
+            String? sentPhrase;
+            when(mockHttpClient.send(any)).thenAnswer((invocation) async {
+              final request =
+                  invocation.positionalArguments[0] as http.MultipartRequest;
+              final requestJson =
+                  jsonDecode(request.fields['request']!)
+                      as Map<String, dynamic>;
+              sentPhrase = requestJson['phrase'] as String;
+              return http.StreamedResponse(bodyStream('{"data":{}}'), 200);
+            });
 
-          final response = await biometry.faceVerify(video: mockFile);
+            final response = await biometry.faceVerify(video: mockFile);
 
-          expect(response.statusCode, 200);
-          expect(sentPhrase, '');
-        });
+            expect(response.statusCode, 200);
+            expect(sentPhrase, '');
+          },
+        );
       });
 
       for (final invalid in <String>[
@@ -1652,28 +1948,28 @@ void main() {
         Biometry.resetPhrase();
       });
 
-      List<String> warnings() => printed
-          .where((m) => m.contains('no replay protection'))
-          .toList();
+      List<String> warnings() =>
+          printed.where((m) => m.contains('no replay protection')).toList();
 
       Future<Biometry> init() => Biometry.initialize(
-            token: 'test-token',
-            client: mockHttpClient,
-            userId: 'john-doe',
-          );
+        token: 'test-token',
+        client: mockHttpClient,
+        userId: 'john-doe',
+      );
 
-      test('warns once per process when initialize() generates the phrase',
-          () async {
-        Biometry.clearChallenge();
-        await init();
-        Biometry.clearChallenge();
-        await init();
+      test(
+        'warns once per process when initialize() generates the phrase',
+        () async {
+          Biometry.clearChallenge();
+          await init();
+          Biometry.clearChallenge();
+          await init();
 
-        expect(warnings(), hasLength(1));
-        expect(warnings().single,
-            contains('/concepts/liveness-challenge/'));
-        expect(warnings().single, contains('Biometry.setChallenge()'));
-      });
+          expect(warnings(), hasLength(1));
+          expect(warnings().single, contains('/concepts/liveness-challenge/'));
+          expect(warnings().single, contains('Biometry.setChallenge()'));
+        },
+      );
 
       test('does not warn when a challenge was set', () async {
         Biometry.setChallenge('48719352');
@@ -1686,9 +1982,12 @@ void main() {
 }
 
 class _FakePathProviderPlatform extends PathProviderPlatform {
+  final String _tempPath = Directory.systemTemp
+      .createTempSync('biometry_test_tmp_')
+      .path;
+
   @override
-  Future<String?> getTemporaryPath() async =>
-      Directory.systemTemp.createTempSync('biometry_test_tmp_').path;
+  Future<String?> getTemporaryPath() async => _tempPath;
 
   @override
   Future<String?> getApplicationDocumentsPath() async =>

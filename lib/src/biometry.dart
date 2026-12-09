@@ -4,7 +4,6 @@ import 'dart:developer' as dev;
 import 'dart:io';
 import 'dart:math';
 
-import 'package:audio_session/audio_session.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_doc_scanner/flutter_doc_scanner.dart';
 import 'package:http/http.dart' as http;
@@ -77,6 +76,11 @@ enum ProxyOperation {
 ///   - [getConsentApprovals] - Retrieves the user's recorded consent template approvals.
 ///   - [assertConsent] - Ensures the user has approved a given consent template.
 ///   - [setChallenge] - Uses the liveness challenge your backend issued as the spoken phrase.
+///   - [endSession] - Ends the session and deletes the files captured during it.
+///   - [dispose] - Releases the HTTP client and deletes captured files.
+///
+/// Every API method throws a [BiometryApiException] when the API responds
+/// with a non-2xx status.
 ///
 /// The phrase the user speaks should come from your backend via
 /// [setChallenge]. If you don't call it, [initialize] generates the digits on
@@ -120,6 +124,10 @@ class Biometry {
   final String? _token;
   final http.Client _client;
 
+  /// Whether [_client] was created by this instance (and so must be closed
+  /// by [dispose]) rather than injected by the caller.
+  final bool _ownsClient;
+
   /// The prefix of every request URL: `baseUrl` in proxy mode, or
   /// `https://api.biometrysolutions.com/api-gateway/v2` in direct mode.
   final String _urlPrefix;
@@ -145,15 +153,26 @@ class Biometry {
   /// The full name passed to [initialize], or an empty string.
   ///
   /// Not sent to the API since 2.0.0: the v2 API identifies users by `userId`.
-  @Deprecated('Not used by the v2 API, which identifies users by userId. '
-      'Will be removed in 3.0.0.')
+  @Deprecated(
+    'Not used by the v2 API, which identifies users by userId. '
+    'Will be removed in a future major version.',
+  )
   final String fullName;
 
   /// The path to the image of the person.
   String? _faceImagePath;
 
-  /// Cached consent approvals, populated on first call to [assertConsent].
+  /// Cached consent approvals, populated by [getConsentApprovals].
   List<ConsentApproval>? _cachedApprovals;
+
+  /// Files the SDK created itself (scanned documents, portrait photos).
+  /// Always deleted by [endSession] and [dispose].
+  final Set<String> _ownedFiles = {};
+
+  /// Videos passed in by the caller. Deleted by [endSession] and [dispose]
+  /// only when they live in the app's temporary directory, i.e. they are
+  /// throwaway captures such as the ones `BiometryScannerWidget` records.
+  final Set<String> _capturedFiles = {};
 
   /// Client app name sent as `X-Client-App` on every API request.
   final String? _clientAppName;
@@ -164,6 +183,7 @@ class Biometry {
   Biometry._(
     this._token,
     this._client,
+    this._ownsClient,
     this.sessionId,
     this._userId,
     // ignore: deprecated_member_use_from_same_package
@@ -175,13 +195,13 @@ class Biometry {
     BiometryHeadersProvider? headersProvider,
     String? clientAppName,
     String? clientAppVersion,
-  })  : _urlPrefix = urlPrefix,
-        _paths = paths,
-        _proxyMode = proxyMode,
-        _headers = headers,
-        _headersProvider = headersProvider,
-        _clientAppName = clientAppName,
-        _clientAppVersion = clientAppVersion;
+  }) : _urlPrefix = urlPrefix,
+       _paths = paths,
+       _proxyMode = proxyMode,
+       _headers = headers,
+       _headersProvider = headersProvider,
+       _clientAppName = clientAppName,
+       _clientAppVersion = clientAppVersion;
 
   /// Starts a Biometry session for [userId] and returns a ready [Biometry].
   ///
@@ -241,8 +261,10 @@ class Biometry {
   static Future<Biometry> initialize({
     String? token,
     required String userId,
-    @Deprecated('Not used by the v2 API, which identifies users by userId. '
-        'Will be removed in 3.0.0.')
+    @Deprecated(
+      'Not used by the v2 API, which identifies users by userId. '
+      'Will be removed in a future major version.',
+    )
     String? fullName,
     String? baseUrl,
     Map<String, String>? headers,
@@ -255,46 +277,63 @@ class Biometry {
     final resolvedBaseUrl = _resolveBaseUrl(baseUrl);
     final String? authToken = (token == null || token.isEmpty) ? null : token;
     if (authToken == null && baseUrl == null) {
-      throw ArgumentError.value(token, 'token',
-          'A token is required unless baseUrl points at your own backend');
+      throw ArgumentError.value(
+        token,
+        'token',
+        'A token is required unless baseUrl points at your own backend',
+      );
     }
     // headers and headersProvider are for your own backend (proxy mode). The
     // Biometry API needs only the token, so they are ignored without baseUrl.
     final bool proxyMode = baseUrl != null;
     if (!proxyMode &&
         ((headers != null && headers.isNotEmpty) || headersProvider != null)) {
-      debugPrint('Biometry: headers and headersProvider only apply with '
-          'baseUrl (proxy mode); they are ignored.');
+      debugPrint(
+        'Biometry: headers and headersProvider only apply with '
+        'baseUrl (proxy mode); they are ignored.',
+      );
     }
     final extraHeaders = Map<String, String>.unmodifiable(
-        proxyMode ? (headers ?? const {}) : const <String, String>{});
-    final BiometryHeadersProvider? extraHeadersProvider =
-        proxyMode ? headersProvider : null;
+      proxyMode ? (headers ?? const {}) : const <String, String>{},
+    );
+    final BiometryHeadersProvider? extraHeadersProvider = proxyMode
+        ? headersProvider
+        : null;
     // Proxy mode uses the v2 paths without the /api-gateway/v2 prefix, so
     // your backend names its own routes; direct mode calls the gateway.
     if (!proxyMode && paths != null && paths.isNotEmpty) {
-      debugPrint('Biometry: paths only apply with baseUrl (proxy mode); '
-          'they are ignored.');
+      debugPrint(
+        'Biometry: paths only apply with baseUrl (proxy mode); '
+        'they are ignored.',
+      );
     }
-    final urlPrefix =
-        proxyMode ? resolvedBaseUrl : '$resolvedBaseUrl$_apiGatewayV2Path';
+    final urlPrefix = proxyMode
+        ? resolvedBaseUrl
+        : '$resolvedBaseUrl$_apiGatewayV2Path';
     final requestPaths = proxyMode ? _resolvePaths(paths) : defaultProxyPaths;
 
-    await _configureAudioSession();
-
     final http.Client httpClient = client ?? http.Client();
-    String id = await _fetchSessionId(
-      _buildUri(urlPrefix, requestPaths[ProxyOperation.startSession]!,
-          query: 'warmup=true'),
-      await _resolveHeaders(
-        token: authToken,
-        clientAppName: clientAppName,
-        clientAppVersion: clientAppVersion,
-        headers: extraHeaders,
-        headersProvider: extraHeadersProvider,
-      ),
-      httpClient,
-    );
+    final String id;
+    try {
+      id = await _fetchSessionId(
+        _buildUri(
+          urlPrefix,
+          requestPaths[ProxyOperation.startSession]!,
+          query: 'warmup=true',
+        ),
+        await _resolveHeaders(
+          token: authToken,
+          clientAppName: clientAppName,
+          clientAppVersion: clientAppVersion,
+          headers: extraHeaders,
+          headersProvider: extraHeadersProvider,
+        ),
+        httpClient,
+      );
+    } catch (_) {
+      if (client == null) httpClient.close();
+      rethrow;
+    }
     // Keep a challenge set with setChallenge() before initialize(); otherwise
     // fall back to the deprecated device-generated phrase.
     if (!_challengeSet) {
@@ -302,12 +341,10 @@ class Biometry {
       _warnDeviceGeneratedChallenge();
     }
 
-    if (kDebugMode) {
-      debugPrint("Phrase: $_phrase");
-    }
     return Biometry._(
       authToken,
       httpClient,
+      client == null,
       id,
       userId,
       fullName ?? '',
@@ -331,8 +368,11 @@ class Biometry {
         uri.host.isEmpty ||
         uri.hasQuery ||
         uri.hasFragment) {
-      throw ArgumentError.value(baseUrl, 'baseUrl',
-          'Must be an absolute http or https URL without a query or fragment');
+      throw ArgumentError.value(
+        baseUrl,
+        'baseUrl',
+        'Must be an absolute http or https URL without a query or fragment',
+      );
     }
     // Flutter's HTTP client ignores the Android and iOS cleartext rules, so
     // an http baseUrl would send headers and recordings unencrypted. Debug
@@ -342,9 +382,12 @@ class Biometry {
     if (uri.scheme == 'http' &&
         (debugReleaseModeOverride ?? kReleaseMode) &&
         !_isLoopbackHost(uri.host)) {
-      throw ArgumentError.value(baseUrl, 'baseUrl',
-          'Must use https in release builds (http is only allowed for '
-          'localhost, 127.0.0.1 and ::1)');
+      throw ArgumentError.value(
+        baseUrl,
+        'baseUrl',
+        'Must use https in release builds (http is only allowed for '
+            'localhost, 127.0.0.1 and ::1)',
+      );
     }
     return trimmed;
   }
@@ -366,7 +409,8 @@ class Biometry {
   /// [defaultProxyPaths] with each override in [overrides] applied after
   /// checking it. Throws an [ArgumentError] for an invalid path.
   static Map<ProxyOperation, String> _resolvePaths(
-      Map<ProxyOperation, String>? overrides) {
+    Map<ProxyOperation, String>? overrides,
+  ) {
     if (overrides == null || overrides.isEmpty) return defaultProxyPaths;
     final result = Map<ProxyOperation, String>.of(defaultProxyPaths);
     overrides.forEach((operation, path) {
@@ -386,20 +430,27 @@ class Biometry {
       throw ArgumentError.value(path, name, 'must start with "/"');
     }
     if (path.contains('?') || path.contains('#')) {
-      throw ArgumentError.value(path, name,
-          'must not contain "?" or "#"; the SDK adds any query string itself');
+      throw ArgumentError.value(
+        path,
+        name,
+        'must not contain "?" or "#"; the SDK adds any query string itself',
+      );
     }
     final expected = _placeholders(defaultProxyPaths[operation]!);
     final actual = _placeholders(path);
-    final strayBrace =
-        path.replaceAll(_placeholderPattern, '').contains(RegExp(r'[{}]'));
+    final strayBrace = path
+        .replaceAll(_placeholderPattern, '')
+        .contains(RegExp(r'[{}]'));
     if (strayBrace || !listEquals(expected, actual)) {
       final wanted = expected.isEmpty
           ? 'no placeholders'
           : 'exactly the placeholders '
-              '${expected.map((p) => '{$p}').join(', ')}, once each';
-      throw ArgumentError.value(path, name,
-          'must contain $wanted, like "${defaultProxyPaths[operation]}"');
+                '${expected.map((p) => '{$p}').join(', ')}, once each';
+      throw ArgumentError.value(
+        path,
+        name,
+        'must contain $wanted, like "${defaultProxyPaths[operation]}"',
+      );
     }
   }
 
@@ -412,7 +463,9 @@ class Biometry {
     String? query,
   }) {
     final filled = path.replaceAllMapped(
-        _placeholderPattern, (m) => Uri.encodeComponent(values[m[1]]!));
+      _placeholderPattern,
+      (m) => Uri.encodeComponent(values[m[1]]!),
+    );
     return Uri.parse('$prefix$filled${query == null ? '' : '?$query'}');
   }
 
@@ -450,10 +503,14 @@ class Biometry {
     return result;
   }
 
-  /// Disposes the Biometry class.
-  static void dispose() {
-    // Dispose of any resources if needed.
-    // For example, if you have a camera controller, you might want to dispose of it here.
+  /// Releases the resources held by this instance: deletes the files
+  /// captured during the session and closes the HTTP client if it was
+  /// created by [initialize]. The instance must not be used afterwards.
+  Future<void> dispose() async {
+    await _deleteSessionFiles();
+    if (_ownsClient) {
+      _client.close();
+    }
   }
 
   /// The minimum number of digits accepted by [setChallenge].
@@ -534,10 +591,12 @@ class Biometry {
   static void _warnDeviceGeneratedChallenge() {
     if (_deviceChallengeWarned) return;
     _deviceChallengeWarned = true;
-    debugPrint('Biometry: no liveness challenge was set, so the phrase was '
-        'generated on the device. This is deprecated: device-generated '
-        'challenges give no replay protection. Pass a challenge issued by '
-        'your backend with Biometry.setChallenge(). See $_challengeDocsUrl');
+    debugPrint(
+      'Biometry: no liveness challenge was set, so the phrase was '
+      'generated on the device. This is deprecated: device-generated '
+      'challenges give no replay protection. Pass a challenge issued by '
+      'your backend with Biometry.setChallenge(). See $_challengeDocsUrl',
+    );
   }
 
   /// Lets tests see the one-time device-challenge warning again.
@@ -551,8 +610,10 @@ class Biometry {
   /// [clearChallenge]), instead of sending an empty phrase.
   static String _requirePhraseWords() {
     if (_phrase.isEmpty) {
-      throw StateError('No liveness challenge set: call '
-          'Biometry.setChallenge() or Biometry.initialize() first.');
+      throw StateError(
+        'No liveness challenge set: call '
+        'Biometry.setChallenge() or Biometry.initialize() first.',
+      );
     }
     return _toWords(_phrase);
   }
@@ -614,30 +675,14 @@ class Biometry {
   /// Deprecated: a phrase generated on the device does not protect against
   /// replayed videos. Have your backend issue the challenge and pass it to
   /// [setChallenge] instead.
-  @Deprecated('Generate the challenge on your backend and pass it to '
-      'Biometry.setChallenge(). Device-generated phrases do not stop replays.')
+  @Deprecated(
+    'Generate the challenge on your backend and pass it to '
+    'Biometry.setChallenge(). Device-generated phrases do not stop replays.',
+  )
   static void resetPhrase() {
     _phrase = _generateDevicePhrase();
     _challengeSet = false;
     _warnDeviceGeneratedChallenge();
-    if (kDebugMode) {
-      debugPrint("Phrase: $_phrase");
-    }
-  }
-
-  static Future<void> _configureAudioSession() async {
-    final session = await AudioSession.instance;
-    await session.configure(AudioSessionConfiguration(
-      avAudioSessionCategory: AVAudioSessionCategory.playAndRecord,
-      avAudioSessionCategoryOptions:
-          AVAudioSessionCategoryOptions.mixWithOthers,
-      androidAudioAttributes: const AndroidAudioAttributes(
-        contentType: AndroidAudioContentType.speech,
-        usage: AndroidAudioUsage.voiceCommunication,
-      ),
-      androidAudioFocusGainType: AndroidAudioFocusGainType.gain,
-      androidWillPauseWhenDucked: false,
-    ));
   }
 
   /// Return the face path captured by docAuth
@@ -651,59 +696,49 @@ class Biometry {
   ) async {
     final request = http.Request('POST', uri)..headers.addAll(headers);
 
-    final response = await client.send(request);
-    final responseBody = await http.Response.fromStream(response);
-    if (kDebugMode) {
-      debugPrint("Response from API: ${responseBody.body}");
+    final response = await http.Response.fromStream(await client.send(request));
+    _log('Start session: ${response.statusCode}');
+    if (response.statusCode != 200) {
+      throw BiometryApiException(
+        'Failed to retrieve session ID',
+        statusCode: response.statusCode,
+        body: response.body,
+      );
     }
-    if (response.statusCode == 200) {
-      final jsonResponse = jsonDecode(responseBody.body);
-      final dataRaw = jsonResponse['data'];
-      final id = dataRaw is Map<String, dynamic>
-          ? dataRaw['session_id'] as String?
-          : null;
-      if (id == null || id.isEmpty) {
-        throw Exception(
-            'Failed to retrieve session ID: missing session_id in response: ${responseBody.body}');
-      }
-      if (kDebugMode) {
-        debugPrint("Session ID: $id");
-      }
-      return id;
-    } else {
-      throw Exception('Failed to retrieve session ID: ${responseBody.body}');
+    final jsonResponse = jsonDecode(response.body);
+    final dataRaw = jsonResponse is Map<String, dynamic>
+        ? jsonResponse['data']
+        : null;
+    final id = dataRaw is Map<String, dynamic>
+        ? dataRaw['session_id'] as String?
+        : null;
+    if (id == null || id.isEmpty) {
+      throw BiometryApiException(
+        'Failed to retrieve session ID: missing session_id in response',
+        statusCode: response.statusCode,
+        body: response.body,
+      );
     }
+    return id;
   }
 
-  /// Ends the session by sending a POST request to the API.
+  /// Ends the session by sending a POST request to the API, then deletes
+  /// the files captured during the session (see [dispose]).
   ///
   /// If [phoneNumber] is provided, the API additionally runs a SIM-swap
   /// fraud check for that number.
   Future<http.Response> endSession({String? phoneNumber}) async {
     final uri = _uri(ProxyOperation.endSession, {'session_id': sessionId});
-    debugPrint("End session: $uri");
-
-    final body = jsonEncode({
-      if (phoneNumber != null) 'phone_number': phoneNumber,
-    });
 
     final request = http.Request('POST', uri)
       ..headers['Content-Type'] = 'application/json'
-      ..body = body;
+      ..body = jsonEncode({
+        if (phoneNumber != null) 'phone_number': phoneNumber,
+      });
 
-    await _addHeaders(request);
-    final response = await _client.send(request);
-    if (response.statusCode == 200) {
-      // clear all files in the temp directory
-      final tempDir = await getTemporaryDirectory();
-      final tempFiles = tempDir.listSync();
-      for (var file in tempFiles) {
-        if (file is File) {
-          await file.delete();
-        }
-      }
-    }
-    return http.Response.fromStream(response);
+    final response = await _send(request, 'End session');
+    await _deleteSessionFiles();
+    return response;
   }
 
   /// Scans a document using the `flutter_doc_scanner` plugin and returns the
@@ -713,14 +748,17 @@ class Biometry {
   /// fails.
   Future<String> scanDocument() async {
     try {
-      final result =
-          await FlutterDocScanner().getScannedDocumentAsImages(page: 1);
+      final result = await FlutterDocScanner().getScannedDocumentAsImages(
+        page: 1,
+      );
       if (result == null || result.images.isEmpty) {
         return "";
       }
-      return result.images.first;
+      final path = result.images.first;
+      _ownedFiles.add(_stripFileUriPrefix(path));
+      return path;
     } on DocScanException catch (e) {
-      debugPrint("Document scan failed: ${e.code} ${e.message}");
+      _log("Document scan failed: ${e.code} ${e.message}");
       return "";
     }
   }
@@ -748,48 +786,14 @@ class Biometry {
   /// Requires the user's authorization and storage consent; call
   /// [giveConsent] first, or this fails with 403.
   Future<http.Response> enrolFace() async {
-    if (_faceImagePath == null) {
-      throw Exception(
-          'No face image available. Please authenticate a document first.');
-    }
+    final faceImagePath = _requireFaceImage();
 
-    final uri = _uri(ProxyOperation.enrollFace);
+    final request =
+        http.MultipartRequest('POST', _uri(ProxyOperation.enrollFace))
+          ..fields['request'] = jsonEncode({'user_id': _userId})
+          ..files.add(await _imagePart('face', faceImagePath));
 
-    final requestJson = jsonEncode({'user_id': _userId});
-
-    final request = http.MultipartRequest('POST', uri)
-      ..fields['request'] = requestJson
-      ..files.add(
-        await http.MultipartFile.fromPath(
-          'face',
-          _faceImagePath!,
-          contentType: _faceImagePath!.toLowerCase().endsWith('.jpg') ||
-                  _faceImagePath!.toLowerCase().endsWith('.jpeg')
-              ? MediaType('image', 'jpeg')
-              : MediaType('image', 'png'),
-        ),
-      );
-
-    if (kDebugMode) {
-      print('Enrol Face request: $request');
-      print('Headers: ${request.headers}');
-    }
-
-    await _addHeaders(request);
-    final streamedResponse = await _client.send(request);
-    final response = await http.Response.fromStream(streamedResponse);
-
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      if (kDebugMode) {
-        print('Error Enrol Face response: ${response.body}');
-      }
-      throw Exception('Face enrollment failed: ${response.statusCode}');
-    }
-
-    if (kDebugMode) {
-      print('Enrol Face response: ${response.body}');
-    }
-    return response;
+    return _send(request, 'Face enrollment');
   }
 
   /// Enrolls voice using the biometry service.
@@ -800,96 +804,54 @@ class Biometry {
     required File videoFile,
     String? vocabulary,
   }) async {
-    final uri = _uri(ProxyOperation.enrollVoice);
+    final request =
+        http.MultipartRequest('POST', _uri(ProxyOperation.enrollVoice))
+          ..fields['request'] = jsonEncode({
+            'user_id': _userId,
+            'phrase': phraseWords,
+            if (vocabulary != null) 'vocabulary': vocabulary,
+          })
+          ..files.add(await _videoPart('voice', videoFile));
 
-    final fileExtension = videoFile.path.split('.').last.toLowerCase();
-    final contentType =
-        MediaType('video', fileExtension); // Dynamic content type
-
-    final requestJson = jsonEncode({
-      'user_id': _userId,
-      'phrase': phraseWords,
-      if (vocabulary != null) 'vocabulary': vocabulary,
-    });
-
-    final request = http.MultipartRequest('POST', uri)
-      ..fields['request'] = requestJson
-      ..files.add(await http.MultipartFile.fromPath(
-        'voice',
-        videoFile.path,
-        contentType: contentType,
-      ));
-
-    if (kDebugMode) {
-      print('Enrol Voice request: $request');
-      print('Headers: ${request.headers}');
-      print('Fields: ${request.fields}');
-    }
-
-    await _addHeaders(request);
-    final streamedResponse = await _client.send(request);
-    final response = await http.Response.fromStream(streamedResponse);
-
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      if (kDebugMode) {
-        print('Error Enrol Voice response: ${response.body}');
-      }
-      throw Exception('Voice enrollment failed: ${response.statusCode}');
-    }
-
-    if (kDebugMode) {
-      print('Enrol Voice response: ${response.body}');
-    }
-    return response;
+    return _send(request, 'Voice enrollment');
   }
 
   /// Verifies an identity document using the biometry service.
   ///
   /// Sends a POST request to the biometry service with the scanned document.
   /// Returns a `Future<http.Response>` object.
-  /// Throws an `Exception` if the request fails.
+  /// Throws a [BiometryException] if the scan is cancelled and a
+  /// [BiometryApiException] if the request fails.
+  ///
+  /// On success, the document's portrait photo (if the API returned one) is
+  /// saved to a temporary file and exposed via [faceImagePath] for use by
+  /// [enrolFace] and [faceMatch]. If the response has no usable portrait,
+  /// [faceImagePath] is `null` afterwards — a portrait from an earlier scan
+  /// is never reused.
   ///
   /// [provider] and [mrzProvider] override the project's default document
   /// authenticity / MRZ extraction providers when supplied.
   Future<http.Response> docAuth({String? provider, String? mrzProvider}) async {
-    final uri = _uri(ProxyOperation.checkDocument);
-    var docFile = await scanDocument();
-    debugPrint("docFile: $docFile");
+    final docFile = await scanDocument();
+    if (docFile.isEmpty) {
+      throw const BiometryException(
+        'Document scan failed: No document file path received',
+      );
+    }
     final filePath = _stripFileUriPrefix(docFile);
 
-    if (docFile.isEmpty) {
-      throw Exception('Document scan failed: No document file path received');
-    }
+    final request =
+        http.MultipartRequest('POST', _uri(ProxyOperation.checkDocument))
+          ..fields['request'] = jsonEncode({
+            'session_id': sessionId,
+            if (provider != null) 'provider': provider,
+            if (mrzProvider != null) 'mrz_provider': mrzProvider,
+          })
+          ..files.add(await _imagePart('document', filePath));
 
-    final requestJson = jsonEncode({
-      'session_id': sessionId,
-      if (provider != null) 'provider': provider,
-      if (mrzProvider != null) 'mrz_provider': mrzProvider,
-    });
+    final response = await _send(request, 'DocAuth');
 
-    final request = http.MultipartRequest('POST', uri)
-      ..fields['request'] = requestJson
-      ..files.add(await http.MultipartFile.fromPath(
-        'document',
-        filePath,
-        contentType: filePath.toLowerCase().endsWith('.jpg') ||
-                filePath.toLowerCase().endsWith('.jpeg')
-            ? MediaType('image', 'jpeg')
-            : MediaType('image', 'png'),
-      ));
-
-    // Send the request and wait for the response stream to complete.
-    await _addHeaders(request);
-    final streamedResponse = await _client.send(request);
-    final response = await http.Response.fromStream(streamedResponse);
-
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw Exception(
-          'DocAuth failed with status code: ${response.statusCode}');
-    }
-
-    // Process the face image from the response.
-    await _processFaceImage(response);
+    await _replaceFaceImage(response);
 
     return response;
   }
@@ -902,64 +864,27 @@ class Biometry {
     File? video,
     bool useSessionVideo = true,
   }) async {
-    if (_faceImagePath == null) {
-      throw Exception('No face image path provided');
-    }
+    final faceImagePath = _requireFaceImage();
     if (!useSessionVideo && video == null) {
-      throw Exception(
-          'A video file is required when useSessionVideo is false.');
+      throw const BiometryException(
+        'A video file is required when useSessionVideo is false.',
+      );
     }
 
-    final uri = _uri(ProxyOperation.faceMatch);
-
-    final requestJson = jsonEncode({
-      'user_id': _userId,
-      'session_id': sessionId,
-      'use_session_video': useSessionVideo,
-    });
-
-    final request = http.MultipartRequest('POST', uri)
-      ..fields['request'] = requestJson
-      ..files.add(
-        await http.MultipartFile.fromPath(
-          'reference_image',
-          _faceImagePath!,
-          contentType: _faceImagePath!.toLowerCase().endsWith('.jpg') ||
-                  _faceImagePath!.toLowerCase().endsWith('.jpeg')
-              ? MediaType('image', 'jpeg')
-              : MediaType('image', 'png'),
-        ),
-      );
+    final request =
+        http.MultipartRequest('POST', _uri(ProxyOperation.faceMatch))
+          ..fields['request'] = jsonEncode({
+            'user_id': _userId,
+            'session_id': sessionId,
+            'use_session_video': useSessionVideo,
+          })
+          ..files.add(await _imagePart('reference_image', faceImagePath));
 
     if (!useSessionVideo && video != null) {
-      request.files.add(await http.MultipartFile.fromPath(
-        'video',
-        video.path,
-        contentType:
-            MediaType('video', video.path.split('.').last.toLowerCase()),
-      ));
+      request.files.add(await _videoPart('video', video));
     }
 
-    if (kDebugMode) {
-      print('request: $request');
-      print("use_session_video: $useSessionVideo");
-    }
-
-    await _addHeaders(request);
-    final streamedResponse = await _client.send(request);
-    final response = await http.Response.fromStream(streamedResponse);
-
-    // Check response status code.
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      if (kDebugMode) {
-        print('Error Face match response: ${response.body}');
-      }
-      throw Exception('Face match request failed: ${response.statusCode}');
-    }
-    if (kDebugMode) {
-      print('Face match response: ${response.body}');
-    }
-    return response;
+    return _send(request, 'Face match');
   }
 
   /// Checks face liveness, active speaker detection, and visual speech
@@ -976,34 +901,18 @@ class Biometry {
     String? trigger,
     String? vocabulary,
   }) async {
-    final uri = _uri(ProxyOperation.liveness);
+    final request = http.MultipartRequest('POST', _uri(ProxyOperation.liveness))
+      ..fields['request'] = jsonEncode({
+        'user_id': _userId,
+        'phrase': phraseWords,
+        'session_id': sessionId,
+        if (excludeServices != null) 'services': {'exclude': excludeServices},
+        if (trigger != null) 'trigger': trigger,
+        if (vocabulary != null) 'vocabulary': vocabulary,
+      })
+      ..files.add(await _videoPart('video', video));
 
-    final requestJson = jsonEncode({
-      'user_id': _userId,
-      'phrase': phraseWords,
-      'session_id': sessionId,
-      if (excludeServices != null) 'services': {'exclude': excludeServices},
-      if (trigger != null) 'trigger': trigger,
-      if (vocabulary != null) 'vocabulary': vocabulary,
-    });
-
-    final request = http.MultipartRequest('POST', uri)
-      ..fields['request'] = requestJson
-      ..files.add(await http.MultipartFile.fromPath(
-        'video',
-        video.path,
-        contentType:
-            MediaType('video', video.path.split('.').last.toLowerCase()),
-      ));
-
-    await _addHeaders(request);
-    final streamedResponse = await _client.send(request);
-    final response = await http.Response.fromStream(streamedResponse);
-
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw Exception('Liveness check failed: ${response.statusCode}');
-    }
-    return response;
+    return _send(request, 'Liveness check');
   }
 
   /// Verifies the face in [video] against the user's enrolled face template.
@@ -1011,34 +920,19 @@ class Biometry {
     required File video,
     String? vocabulary,
   }) async {
-    final uri = _uri(ProxyOperation.faceVerify);
+    final request =
+        http.MultipartRequest('POST', _uri(ProxyOperation.faceVerify))
+          ..fields['request'] = jsonEncode({
+            'user_id': _userId,
+            // Face verify needs no challenge, so an empty phrase is sent as is
+            // rather than throwing like livenessCheck and voiceVerify.
+            'phrase': _toWords(_phrase),
+            'session_id': sessionId,
+            if (vocabulary != null) 'vocabulary': vocabulary,
+          })
+          ..files.add(await _videoPart('video', video));
 
-    final requestJson = jsonEncode({
-      'user_id': _userId,
-      // Face verify needs no challenge, so an empty phrase is sent as is
-      // rather than throwing like livenessCheck and voiceVerify.
-      'phrase': _toWords(_phrase),
-      'session_id': sessionId,
-      if (vocabulary != null) 'vocabulary': vocabulary,
-    });
-
-    final request = http.MultipartRequest('POST', uri)
-      ..fields['request'] = requestJson
-      ..files.add(await http.MultipartFile.fromPath(
-        'video',
-        video.path,
-        contentType:
-            MediaType('video', video.path.split('.').last.toLowerCase()),
-      ));
-
-    await _addHeaders(request);
-    final streamedResponse = await _client.send(request);
-    final response = await http.Response.fromStream(streamedResponse);
-
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw Exception('Face verify failed: ${response.statusCode}');
-    }
-    return response;
+    return _send(request, 'Face verify');
   }
 
   /// Verifies the speaker in [video] against the user's enrolled voice
@@ -1047,32 +941,17 @@ class Biometry {
     required File video,
     String? vocabulary,
   }) async {
-    final uri = _uri(ProxyOperation.voiceVerify);
+    final request =
+        http.MultipartRequest('POST', _uri(ProxyOperation.voiceVerify))
+          ..fields['request'] = jsonEncode({
+            'user_id': _userId,
+            'phrase': phraseWords,
+            'session_id': sessionId,
+            if (vocabulary != null) 'vocabulary': vocabulary,
+          })
+          ..files.add(await _videoPart('voice', video));
 
-    final requestJson = jsonEncode({
-      'user_id': _userId,
-      'phrase': phraseWords,
-      'session_id': sessionId,
-      if (vocabulary != null) 'vocabulary': vocabulary,
-    });
-
-    final request = http.MultipartRequest('POST', uri)
-      ..fields['request'] = requestJson
-      ..files.add(await http.MultipartFile.fromPath(
-        'voice',
-        video.path,
-        contentType:
-            MediaType('video', video.path.split('.').last.toLowerCase()),
-      ));
-
-    await _addHeaders(request);
-    final streamedResponse = await _client.send(request);
-    final response = await http.Response.fromStream(streamedResponse);
-
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw Exception('Voice verify failed: ${response.statusCode}');
-    }
-    return response;
+    return _send(request, 'Voice verify');
   }
 
   /// Submits [video] for asynchronous deepfake analysis.
@@ -1082,30 +961,15 @@ class Biometry {
   /// verdict — poll `GET /v2/deepfake/checks/{id}` (not yet wrapped by this
   /// SDK) using the returned check `id` if you need the final result.
   Future<http.Response> deepfakeCheck({required File video}) async {
-    final uri = _uri(ProxyOperation.deepfakeCheck);
+    final request =
+        http.MultipartRequest('POST', _uri(ProxyOperation.deepfakeCheck))
+          ..fields['request'] = jsonEncode({
+            'user_id': _userId,
+            'session_id': sessionId,
+          })
+          ..files.add(await _videoPart('video', video));
 
-    final requestJson = jsonEncode({
-      'user_id': _userId,
-      'session_id': sessionId,
-    });
-
-    final request = http.MultipartRequest('POST', uri)
-      ..fields['request'] = requestJson
-      ..files.add(await http.MultipartFile.fromPath(
-        'video',
-        video.path,
-        contentType:
-            MediaType('video', video.path.split('.').last.toLowerCase()),
-      ));
-
-    await _addHeaders(request);
-    final streamedResponse = await _client.send(request);
-    final response = await http.Response.fromStream(streamedResponse);
-
-    if (response.statusCode != 200 && response.statusCode != 201) {
-      throw Exception('Deepfake check failed: ${response.statusCode}');
-    }
-    return response;
+    return _send(request, 'Deepfake check');
   }
 
   /// Records that the user has approved the custom consent template
@@ -1115,70 +979,334 @@ class Biometry {
   /// [enrolFace] and [enrolVoice] require; use [giveConsent] for that. There
   /// is no way to withdraw a template approval.
   Future<http.Response> approveConsent({required String consentId}) async {
-    final uri = _uri(ProxyOperation.approveConsent,
-        {'consent_id': consentId, 'user_id': _userId});
+    final uri = _uri(ProxyOperation.approveConsent, {
+      'consent_id': consentId,
+      'user_id': _userId,
+    });
 
-    final request = http.Request('POST', uri);
-
-    debugPrint("request: $request");
-    await _addHeaders(request);
-    final response = await _client.send(request);
-    final httpResponse = await http.Response.fromStream(response);
-    if (httpResponse.statusCode >= 200 && httpResponse.statusCode < 300) {
-      _cachedApprovals = null;
-    }
-    return httpResponse;
+    final response = await _send(http.Request('POST', uri), 'Consent approval');
+    _cachedApprovals = null;
+    return response;
   }
 
-  Future<void> _processFaceImage(http.Response response) async {
+  /// Ensures the user has approved the consent template [consentId].
+  ///
+  /// Approvals fetched earlier in the session are reused when they already
+  /// contain [consentId]; otherwise they are re-fetched, so an approval
+  /// recorded elsewhere (another device, the dashboard) is picked up.
+  /// Throws a [BiometryException] if the consent has not been approved.
+  Future<void> assertConsent({required String consentId}) async {
+    bool approves(List<ConsentApproval> approvals) =>
+        approvals.any((a) => a.consentId == consentId);
+
+    final cached = _cachedApprovals;
+    if (cached != null && approves(cached)) return;
+
+    if (!approves(await getConsentApprovals())) {
+      throw BiometryException(
+        'User "$_userId" has not approved consent "$consentId".',
+      );
+    }
+  }
+
+  /// Retrieves all consent approvals recorded for the current user.
+  Future<List<ConsentApproval>> getConsentApprovals() async {
+    final uri = _uri(ProxyOperation.getConsentApprovals, {'user_id': _userId});
+
+    final response = await _get(uri, 'Get consent approvals');
+
+    final json = jsonDecode(response.body);
+    final dataRaw = json is Map<String, dynamic> ? json['data'] : null;
+    if (dataRaw is! List) {
+      throw BiometryApiException(
+        'Unexpected consent approvals response format',
+        statusCode: response.statusCode,
+        body: response.body,
+      );
+    }
+    final approvals = dataRaw
+        .map((e) => ConsentApproval.fromJson(e as Map<String, dynamic>))
+        .toList();
+    _cachedApprovals = approvals;
+    return approvals;
+  }
+
+  /// Records that the user consents to Biometry processing ([authorization])
+  /// and storing ([storage]) their biometric data. Both default to `true`.
+  ///
+  /// [enrolFace] and [enrolVoice] require both consents and fail with 403
+  /// without them. Collect the user's agreement in your app first, then call
+  /// this before enrolling. Giving a consent the user already gave is a no-op.
+  ///
+  /// This is not [approveConsent], which records a custom consent template
+  /// and does not unlock enrollment.
+  ///
+  /// Returns the user's consent state after the change. Throws an
+  /// [ArgumentError] if both are `false`, and a [BiometryApiException] if the
+  /// API call fails.
+  ///
+  /// Direct mode only. In proxy mode (`baseUrl` set) this throws a
+  /// [StateError] without sending a request: your backend records consent
+  /// itself (the reference proxy has `POST /onboarding/consent`).
+  Future<ConsentStatus> giveConsent({
+    bool authorization = true,
+    bool storage = true,
+  }) async {
+    _requireDirectMode('giveConsent');
+    return _setConsents(true, authorization: authorization, storage: storage);
+  }
+
+  /// Withdraws the user's [authorization] and/or [storage] consent. Both
+  /// default to `true` (withdraw both). Enrollment fails with 403 afterwards
+  /// until [giveConsent] is called again. Withdrawing a consent the user never
+  /// gave is a no-op.
+  ///
+  /// Returns the user's consent state after the change. Throws an
+  /// [ArgumentError] if both are `false`, and a [BiometryApiException] if the
+  /// API call fails.
+  ///
+  /// Direct mode only. In proxy mode (`baseUrl` set) this throws a
+  /// [StateError] without sending a request; withdraw consent through your
+  /// backend.
+  Future<ConsentStatus> revokeConsent({
+    bool authorization = true,
+    bool storage = true,
+  }) async {
+    _requireDirectMode('revokeConsent');
+    return _setConsents(false, authorization: authorization, storage: storage);
+  }
+
+  /// Retrieves whether the user has given authorization and storage consent.
+  /// A user who never gave consent has both `false`.
+  ///
+  /// Direct mode only. In proxy mode (`baseUrl` set) this throws a
+  /// [StateError] without sending a request; ask your backend instead.
+  Future<ConsentStatus> getConsentStatus() async {
+    _requireDirectMode('getConsentStatus');
+    final response = await _get(_consentsUri, 'Get consent status');
+    return _parseConsentStatus(response);
+  }
+
+  /// The direct-mode consents URL,
+  /// `https://api.biometrysolutions.com/api-gateway/v2/users/{user_id}/consents`.
+  Uri get _consentsUri =>
+      _buildUri(_urlPrefix, _consentsPath, values: {'user_id': _userId});
+
+  /// Throws a [StateError] in proxy mode. The reference proxy does not
+  /// forward the SDK's consent calls, so consent goes through your backend.
+  void _requireDirectMode(String method) {
+    if (_proxyMode) {
+      throw StateError(
+        '$method is not available in proxy mode: your backend '
+        'records consent (the reference proxy has POST /onboarding/consent)',
+      );
+    }
+  }
+
+  /// Sends `PUT /users/{user_id}/consents` setting each selected consent to
+  /// [given].
+  Future<ConsentStatus> _setConsents(
+    bool given, {
+    required bool authorization,
+    required bool storage,
+  }) async {
+    if (!authorization && !storage) {
+      throw ArgumentError(
+        'At least one of authorization or storage must be true',
+      );
+    }
+    final request = http.Request('PUT', _consentsUri)
+      ..headers['Content-Type'] = 'application/json'
+      ..body = jsonEncode({
+        if (authorization) 'authorization': given,
+        if (storage) 'storage': given,
+      });
+    final response = await _send(
+      request,
+      given ? 'Give consent' : 'Revoke consent',
+    );
+    return _parseConsentStatus(response);
+  }
+
+  ConsentStatus _parseConsentStatus(http.Response response) {
+    final json = jsonDecode(response.body);
+    final data = json is Map<String, dynamic> ? json['data'] : null;
+    if (data is! Map<String, dynamic>) {
+      throw BiometryApiException(
+        'Unexpected consent response format',
+        statusCode: response.statusCode,
+        body: response.body,
+      );
+    }
+    return ConsentStatus.fromJson(data);
+  }
+
+  /// Sends [request] with the headers from [_addHeaders], and returns the
+  /// buffered response. Throws a [BiometryApiException] labelled with
+  /// [operation] on a non-2xx status.
+  Future<http.Response> _send(
+    http.BaseRequest request,
+    String operation,
+  ) async {
+    await _addHeaders(request);
+    final response = await http.Response.fromStream(
+      await _client.send(request),
+    );
+    _log('$operation: ${response.statusCode}');
+
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw BiometryApiException(
+        '$operation failed',
+        statusCode: response.statusCode,
+        body: response.body,
+      );
+    }
+    return response;
+  }
+
+  /// Sends a GET to [uri] with the headers from [_addHeaders]. Throws a
+  /// [BiometryApiException] labelled with [operation] on a non-2xx status.
+  Future<http.Response> _get(Uri uri, String operation) async {
+    final response = await _client.get(uri, headers: await _requestHeaders());
+    _log('$operation: ${response.statusCode}');
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw BiometryApiException(
+        '$operation failed',
+        statusCode: response.statusCode,
+        body: response.body,
+      );
+    }
+    return response;
+  }
+
+  Future<Map<String, String>> _requestHeaders() => _resolveHeaders(
+    token: _token,
+    clientAppName: _clientAppName,
+    clientAppVersion: _clientAppVersion,
+    headers: _headers,
+    headersProvider: _headersProvider,
+  );
+
+  /// Adds `Authorization` (when there is a token), the client app headers and
+  /// the custom headers from [initialize] to [request].
+  Future<void> _addHeaders(http.BaseRequest request) async {
+    request.headers.addAll(await _requestHeaders());
+  }
+
+  /// Logs [message] in debug builds only. Never pass tokens, phrases,
+  /// headers or response bodies — they contain credentials or personal data.
+  static void _log(String message) {
+    if (kDebugMode) {
+      dev.log(message, name: 'biometry');
+    }
+  }
+
+  String _requireFaceImage() {
+    final path = _faceImagePath;
+    if (path == null) {
+      throw const BiometryException(
+        'No face image available. Call docAuth() first and check that it '
+        'returned a portrait photo.',
+      );
+    }
+    return path;
+  }
+
+  Future<http.MultipartFile> _imagePart(String field, String path) =>
+      http.MultipartFile.fromPath(
+        field,
+        path,
+        contentType: _imageMediaType(path),
+      );
+
+  Future<http.MultipartFile> _videoPart(String field, File video) {
+    _capturedFiles.add(video.path);
+    return http.MultipartFile.fromPath(
+      field,
+      video.path,
+      contentType: _videoMediaType(video.path),
+    );
+  }
+
+  static MediaType _imageMediaType(String path) {
+    final lower = path.toLowerCase();
+    return lower.endsWith('.jpg') || lower.endsWith('.jpeg')
+        ? MediaType('image', 'jpeg')
+        : MediaType('image', 'png');
+  }
+
+  static MediaType _videoMediaType(String path) {
+    final extension = path.split('.').last.toLowerCase();
+    switch (extension) {
+      case 'mov':
+      case 'qt':
+        return MediaType('video', 'quicktime');
+      case 'm4v':
+        return MediaType('video', 'mp4');
+      default:
+        return MediaType('video', extension);
+    }
+  }
+
+  /// Replaces the current portrait photo with the one in [response] — or
+  /// clears it if the response has none — deleting the previous file.
+  Future<void> _replaceFaceImage(http.Response response) async {
+    final previous = _faceImagePath;
+    _faceImagePath = await _saveFaceImage(response);
+    if (previous != null) {
+      _ownedFiles.remove(previous);
+      await _deleteFile(previous);
+    }
+  }
+
+  /// Saves the portrait photo in a docAuth [response] to the temporary
+  /// directory (excluded from device backups) and returns its path, or
+  /// `null` if the response has no valid portrait photo.
+  Future<String?> _saveFaceImage(http.Response response) async {
     try {
       final jsonResponse = jsonDecode(utf8.decode(response.bodyBytes));
+      final dataRaw = jsonResponse is Map<String, dynamic>
+          ? jsonResponse['data']
+          : null;
+      final portraitPhotoBase64 = dataRaw is Map<String, dynamic>
+          ? dataRaw['portrait_photo']
+          : null;
 
-      if (jsonResponse is! Map<String, dynamic> ||
-          !jsonResponse.containsKey('data')) {
-        dev.log('Error: Invalid JSON response - missing or invalid "data" key');
-        return;
+      if (portraitPhotoBase64 is! String ||
+          !_isValidBase64(portraitPhotoBase64)) {
+        _log('DocAuth response has no valid portrait_photo');
+        return null;
       }
-
-      final dataRaw = jsonResponse['data'];
-      if (dataRaw is! Map<String, dynamic>) {
-        dev.log('Error: Invalid JSON response - "data" is null or not a map');
-        return;
-      }
-      final data = dataRaw;
-      if (!data.containsKey('portrait_photo') ||
-          data['portrait_photo'] is! String) {
-        dev.log('Error: Missing or invalid "portrait_photo" key');
-        return;
-      }
-
-      final portraitPhotoBase64 = data['portrait_photo'] as String;
-
-      if (!_isValidBase64(portraitPhotoBase64)) {
-        dev.log('Error: Invalid base64 string format');
-        return;
-      }
-
-      dev.log(
-          'Portrait photo received (${portraitPhotoBase64.length} base64 chars)');
 
       final imageBytes = base64Decode(portraitPhotoBase64);
 
-      final directory = await getApplicationDocumentsDirectory();
+      final directory = await getTemporaryDirectory();
       final filePath =
-          '${directory.path}/face_match_${DateTime.now().millisecondsSinceEpoch}.png';
+          '${directory.path}/biometry_portrait_'
+          '${DateTime.now().millisecondsSinceEpoch}.${_imageExtension(imageBytes)}';
 
-      final imageFile = File(filePath);
-      await imageFile.writeAsBytes(imageBytes);
-
-      _faceImagePath = filePath;
-
-      dev.log('Face image saved to: $filePath');
+      await File(filePath).writeAsBytes(imageBytes);
+      _ownedFiles.add(filePath);
+      return filePath;
     } catch (e, stackTrace) {
-      dev.log('Error processing face image: $e',
-          error: e, stackTrace: stackTrace);
-      return;
+      _log('Error processing face image: $e');
+      if (kDebugMode) {
+        dev.log('', name: 'biometry', error: e, stackTrace: stackTrace);
+      }
+      return null;
     }
+  }
+
+  /// Picks a file extension from the image's magic bytes, so the saved file
+  /// (and the content type later derived from it) matches its real format.
+  static String _imageExtension(List<int> bytes) {
+    if (bytes.length >= 3 &&
+        bytes[0] == 0xFF &&
+        bytes[1] == 0xD8 &&
+        bytes[2] == 0xFF) {
+      return 'jpg';
+    }
+    return 'png';
   }
 
   bool _isValidBase64(String str) {
@@ -1203,176 +1331,86 @@ class Biometry {
     }
   }
 
-  Future<Map<String, String>> _requestHeaders() => _resolveHeaders(
-        token: _token,
-        clientAppName: _clientAppName,
-        clientAppVersion: _clientAppVersion,
-        headers: _headers,
-        headersProvider: _headersProvider,
-      );
-
-  /// Adds `Authorization` (when there is a token), the client app headers and
-  /// the custom headers from [initialize] to [request].
-  Future<void> _addHeaders(http.BaseRequest request) async {
-    request.headers.addAll(await _requestHeaders());
-  }
-
   String _stripFileUriPrefix(String uri) {
     if (uri.startsWith('file://')) {
-      return uri.replaceFirst('file://', '');
+      return Uri.parse(uri).toFilePath();
     }
     return uri;
   }
 
-  /// Ensures the user has approved the consent template [consentId],
-  /// fetching and caching the user's approvals on first call. Subsequent
-  /// calls within the same session reuse the cached value without an extra
-  /// network request.
-  Future<void> assertConsent({required String consentId}) async {
-    final approvals = _cachedApprovals ?? await getConsentApprovals();
-    _cachedApprovals = approvals;
-
-    final hasApproval = approvals.any((a) => a.consentId == consentId);
-    if (!hasApproval) {
-      throw Exception('User "$_userId" has not approved consent "$consentId".');
-    }
-  }
-
-  /// Retrieves all consent approvals recorded for the current user.
-  Future<List<ConsentApproval>> getConsentApprovals() async {
-    final uri = _uri(ProxyOperation.getConsentApprovals, {'user_id': _userId});
-
-    final response = await _client.get(
-      uri,
-      headers: await _requestHeaders(),
-    );
-
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw Exception('Failed to fetch consent approvals: ${response.body}');
+  /// Deletes the files the SDK created plus any caller-supplied videos that
+  /// live in the temporary directory. Never touches other files, and never
+  /// throws — cleanup failures are logged and skipped.
+  Future<void> _deleteSessionFiles() async {
+    final toDelete = {..._ownedFiles};
+    if (_capturedFiles.isNotEmpty) {
+      try {
+        final tempDir = (await getTemporaryDirectory()).absolute.path;
+        final prefix = tempDir.endsWith(Platform.pathSeparator)
+            ? tempDir
+            : '$tempDir${Platform.pathSeparator}';
+        toDelete.addAll(
+          _capturedFiles.where(
+            (path) => File(path).absolute.path.startsWith(prefix),
+          ),
+        );
+      } catch (e) {
+        _log('Could not resolve the temporary directory: $e');
+      }
     }
 
-    final json = jsonDecode(response.body) as Map<String, dynamic>;
-    final dataRaw = json['data'];
-    if (dataRaw is! List) {
-      throw Exception(
-        'Unexpected consent approvals response format: ${response.body}',
-      );
+    for (final path in toDelete) {
+      await _deleteFile(path);
     }
-    final approvals = dataRaw
-        .map((e) => ConsentApproval.fromJson(e as Map<String, dynamic>))
-        .toList();
-    _cachedApprovals = approvals;
-    return approvals;
+    _ownedFiles.clear();
+    _capturedFiles.clear();
+    _faceImagePath = null;
   }
 
-  /// Records that the user consents to Biometry processing ([authorization])
-  /// and storing ([storage]) their biometric data. Both default to `true`.
-  ///
-  /// [enrolFace] and [enrolVoice] require both consents and fail with 403
-  /// without them. Collect the user's agreement in your app first, then call
-  /// this before enrolling. Giving a consent the user already gave is a no-op.
-  ///
-  /// This is not [approveConsent], which records a custom consent template
-  /// and does not unlock enrollment.
-  ///
-  /// Returns the user's consent state after the change. Throws an
-  /// [ArgumentError] if both are `false`, and an [Exception] if the API call
-  /// fails.
-  ///
-  /// Direct mode only. In proxy mode (`baseUrl` set) this throws a
-  /// [StateError] without sending a request: your backend records consent
-  /// itself (the reference proxy has `POST /onboarding/consent`).
-  Future<ConsentStatus> giveConsent({
-    bool authorization = true,
-    bool storage = true,
-  }) async {
-    _requireDirectMode('giveConsent');
-    return _setConsents(true, authorization: authorization, storage: storage);
-  }
-
-  /// Withdraws the user's [authorization] and/or [storage] consent. Both
-  /// default to `true` (withdraw both). Enrollment fails with 403 afterwards
-  /// until [giveConsent] is called again. Withdrawing a consent the user never
-  /// gave is a no-op.
-  ///
-  /// Returns the user's consent state after the change. Throws an
-  /// [ArgumentError] if both are `false`, and an [Exception] if the API call
-  /// fails.
-  ///
-  /// Direct mode only. In proxy mode (`baseUrl` set) this throws a
-  /// [StateError] without sending a request; withdraw consent through your
-  /// backend.
-  Future<ConsentStatus> revokeConsent({
-    bool authorization = true,
-    bool storage = true,
-  }) async {
-    _requireDirectMode('revokeConsent');
-    return _setConsents(false, authorization: authorization, storage: storage);
-  }
-
-  /// Retrieves whether the user has given authorization and storage consent.
-  /// A user who never gave consent has both `false`.
-  ///
-  /// Direct mode only. In proxy mode (`baseUrl` set) this throws a
-  /// [StateError] without sending a request; ask your backend instead.
-  Future<ConsentStatus> getConsentStatus() async {
-    _requireDirectMode('getConsentStatus');
-    final response = await _client.get(
-      _consentsUri,
-      headers: await _requestHeaders(),
-    );
-    return _parseConsentStatus(response, 'fetch');
-  }
-
-  /// The direct-mode consents URL,
-  /// `https://api.biometrysolutions.com/api-gateway/v2/users/{user_id}/consents`.
-  Uri get _consentsUri =>
-      _buildUri(_urlPrefix, _consentsPath, values: {'user_id': _userId});
-
-  /// Throws a [StateError] in proxy mode. The reference proxy does not
-  /// forward the SDK's consent calls, so consent goes through your backend.
-  void _requireDirectMode(String method) {
-    if (_proxyMode) {
-      throw StateError('$method is not available in proxy mode: your backend '
-          'records consent (the reference proxy has POST /onboarding/consent)');
+  static Future<void> _deleteFile(String path) async {
+    try {
+      final file = File(path);
+      if (await file.exists()) {
+        await file.delete();
+      }
+    } catch (e) {
+      _log('Could not delete $path: $e');
     }
   }
+}
 
-  /// Sends `PUT /users/{user_id}/consents` setting each selected consent to
-  /// [given].
-  Future<ConsentStatus> _setConsents(
-    bool given, {
-    required bool authorization,
-    required bool storage,
-  }) async {
-    if (!authorization && !storage) {
-      throw ArgumentError(
-          'At least one of authorization or storage must be true');
-    }
-    final request = http.Request('PUT', _consentsUri)
-      ..headers['Content-Type'] = 'application/json'
-      ..body = jsonEncode({
-        if (authorization) 'authorization': given,
-        if (storage) 'storage': given,
-      });
-    await _addHeaders(request);
-    final response =
-        await http.Response.fromStream(await _client.send(request));
-    return _parseConsentStatus(response, given ? 'give' : 'revoke');
-  }
+/// Thrown by [Biometry] when an operation cannot be performed, for example
+/// when a required capture is missing.
+class BiometryException implements Exception {
+  /// A human-readable description of the failure.
+  final String message;
 
-  ConsentStatus _parseConsentStatus(http.Response response, String action) {
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw Exception(
-          'Failed to $action consent: ${response.statusCode} ${response.body}');
-    }
-    final json = jsonDecode(response.body);
-    final data = json is Map<String, dynamic> ? json['data'] : null;
-    if (data is! Map<String, dynamic>) {
-      throw Exception('Unexpected consent response format: ${response.body}');
-    }
-    return ConsentStatus.fromJson(data);
-  }
+  /// Creates an exception with the given [message].
+  const BiometryException(this.message);
+
+  @override
+  String toString() => 'BiometryException: $message';
+}
+
+/// Thrown by [Biometry] when the API responds with an error status or an
+/// unexpected body.
+class BiometryApiException extends BiometryException {
+  /// The HTTP status code of the response.
+  final int statusCode;
+
+  /// The raw response body. It may contain personal data, so it is not
+  /// included in [toString]; avoid logging it in production.
+  final String body;
+
+  /// Creates an exception for a failed API response.
+  const BiometryApiException(
+    super.message, {
+    required this.statusCode,
+    required this.body,
+  });
+
+  @override
+  String toString() => 'BiometryApiException: $message (HTTP $statusCode)';
 }
 
 /// The user's authorization and storage consent, as returned by
@@ -1401,10 +1439,10 @@ class ConsentStatus {
 
   /// Parses [ConsentStatus] from the API JSON shape.
   factory ConsentStatus.fromJson(Map<String, dynamic> json) => ConsentStatus(
-        userId: json['user_id'] as String,
-        authorization: json['authorization'] as bool,
-        storage: json['storage'] as bool,
-      );
+    userId: json['user_id'] as String,
+    authorization: json['authorization'] as bool,
+    storage: json['storage'] as bool,
+  );
 }
 
 /// A single consent approval record, as returned by

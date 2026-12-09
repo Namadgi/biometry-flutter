@@ -18,7 +18,7 @@ This package is tailored specifically for developers building high-security appl
 ### Prerequisites
 
 - Obtain an API token from [Biometry](https://console.biometrysolutions.com), and keep it on your backend (see [Proxy mode](#proxy-mode-recommended)).
-- Flutter SDK version `>=3.0.0 <4.0.0`
+- Flutter SDK version `>=3.38.0` (Dart `>=3.10.0`)
 - Android minimum SDK version: 21
 - iOS minimum platform version: 13.0
 
@@ -28,7 +28,7 @@ Add to your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  biometry: ^2.0.0
+  biometry: ^3.0.0
 ```
 
 Run:
@@ -57,11 +57,13 @@ Update `ios/Podfile`:
 platform :ios, '13.0'
 ```
 
-Configure camera permissions in `Info.plist`:
+Configure camera and microphone permissions in `Info.plist` (the scanner records video with audio):
 
 ```xml
 <key>NSCameraUsageDescription</key>
 <string>This app requires camera access for biometric authentication.</string>
+<key>NSMicrophoneUsageDescription</key>
+<string>This app requires microphone access for biometric authentication.</string>
 ```
 
 Enable camera permissions via the `Podfile`:
@@ -232,8 +234,11 @@ BiometryScannerWidget(
     final response = await biometry.livenessCheck(video: videoFile);
     print(response.body);
   },
+  onError: (error) => print('Camera error: $error'),
 );
 ```
+
+The widget records for one second per word of `phrase` but does not display the phrase — show it next to the widget so the user knows what to say. If the camera cannot be started, the widget shows an error message and calls `onError`.
 
 The captured video can be run through any combination of [`livenessCheck`](#liveness-face-verification-voice-verification--deepfake-detection), `faceVerify`, `voiceVerify`, and `deepfakeCheck` depending on what your flow needs — they are independent calls, not a single bundled step.
 
@@ -330,6 +335,22 @@ await biometry.assertConsent(consentId: 'your-consent-template-id');
 
 A template approval cannot be withdrawn.
 
+### Error Handling
+
+Every API method throws a `BiometryApiException` when the API responds with a non-2xx status. It carries the `statusCode` and the raw `body`. Other failures, such as calling `enrolFace()` before `docAuth()` has captured a portrait, throw a `BiometryException`.
+
+```dart
+try {
+  await biometry.faceVerify(video: videoFile);
+} on BiometryApiException catch (e) {
+  print('API error ${e.statusCode}');
+} on BiometryException catch (e) {
+  print(e.message);
+}
+```
+
+> The response `body` may contain personal data — avoid logging it in production.
+
 ### Ending a Session
 
 ```dart
@@ -338,6 +359,14 @@ final response = await biometry.endSession();
 // Optionally run a SIM-swap fraud check for a phone number when ending.
 final simSwapResponse =
     await biometry.endSession(phoneNumber: '+15551234567');
+```
+
+`endSession()` deletes the files captured during the session: the scanned document, the extracted portrait photo, and any videos passed to the SDK that live in the app's temporary directory. Files elsewhere are never touched.
+
+When you're done with the instance, call `dispose()` to delete any remaining captured files and close the HTTP client the SDK created:
+
+```dart
+await biometry.dispose();
 ```
 
 ## Example Application
