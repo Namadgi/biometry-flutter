@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:biometry/src/biometry.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -142,6 +143,7 @@ void main() {
         token: 'test-token',
         client: mockHttpClient,
         userId: 'john-doe',
+        // ignore: deprecated_member_use_from_same_package
         fullName: 'John Doe',
       );
     });
@@ -177,7 +179,6 @@ void main() {
           () => Biometry.initialize(
             token: 'bad-token',
             userId: 'john-doe',
-            fullName: 'John Doe',
             client: failingClient,
           ),
           throwsA(isA<Exception>()),
@@ -196,7 +197,6 @@ void main() {
             () => Biometry.initialize(
               token: 'test-token',
               userId: 'john-doe',
-              fullName: 'John Doe',
               client: malformedClient,
             ),
             throwsA(isA<Exception>()),
@@ -782,6 +782,170 @@ void main() {
       );
     });
 
+    group('user consents', () {
+      const consentsUrl = '$v2Base/users/john-doe/consents';
+
+      // Captures each PUT to the consents endpoint and answers with the
+      // state the request asked for.
+      List<http.Request> stubConsentPuts({int status = 200}) {
+        final puts = <http.Request>[];
+        when(mockHttpClient.send(any)).thenAnswer((invocation) async {
+          final request = invocation.positionalArguments[0] as http.Request;
+          if (request.url.toString() != consentsUrl) {
+            fail('Unexpected URL call: ${request.url}');
+          }
+          puts.add(request);
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          return http.StreamedResponse(
+            bodyStream(
+              jsonEncode({
+                'data': {
+                  'user_id': 'john-doe',
+                  'authorization': body['authorization'] ?? false,
+                  'storage': body['storage'] ?? false,
+                },
+                'meta': {},
+              }),
+            ),
+            status,
+          );
+        });
+        return puts;
+      }
+
+      test('giveConsent gives both consents by default', () async {
+        final puts = stubConsentPuts();
+
+        final status = await biometry.giveConsent();
+
+        expect(puts, hasLength(1));
+        expect(puts.single.method, 'PUT');
+        expect(puts.single.headers['Authorization'], 'Bearer test-token');
+        expect(
+          puts.single.headers['Content-Type'],
+          startsWith('application/json'),
+        );
+        expect(jsonDecode(puts.single.body), {
+          'authorization': true,
+          'storage': true,
+        });
+        expect(status.userId, 'john-doe');
+        expect(status.authorization, isTrue);
+        expect(status.storage, isTrue);
+        expect(status.canEnrol, isTrue);
+      });
+
+      test('giveConsent sends only the selected consent', () async {
+        final puts = stubConsentPuts();
+
+        await biometry.giveConsent(storage: false);
+
+        expect(jsonDecode(puts.single.body), {'authorization': true});
+      });
+
+      test('revokeConsent withdraws the selected consents', () async {
+        final puts = stubConsentPuts();
+
+        await biometry.revokeConsent();
+        await biometry.revokeConsent(authorization: false);
+
+        expect(jsonDecode(puts[0].body), {
+          'authorization': false,
+          'storage': false,
+        });
+        expect(jsonDecode(puts[1].body), {'storage': false});
+      });
+
+      test('give and revoke reject selecting nothing', () {
+        expect(
+          () => biometry.giveConsent(authorization: false, storage: false),
+          throwsArgumentError,
+        );
+        expect(
+          () => biometry.revokeConsent(authorization: false, storage: false),
+          throwsArgumentError,
+        );
+      });
+
+      test('giveConsent throws when the API call fails', () async {
+        stubConsentPuts(status: 400);
+
+        expect(() => biometry.giveConsent(), throwsA(isA<Exception>()));
+      });
+
+      test('getConsentStatus returns the recorded state', () async {
+        Uri? capturedUri;
+        when(mockHttpClient.get(any, headers: anyNamed('headers'))).thenAnswer((
+          invocation,
+        ) async {
+          capturedUri = invocation.positionalArguments[0] as Uri;
+          return http.Response(
+            '{"data":{"user_id":"john-doe","authorization":true,'
+            '"storage":false},"meta":{}}',
+            200,
+          );
+        });
+
+        final status = await biometry.getConsentStatus();
+
+        expect(capturedUri.toString(), consentsUrl);
+        expect(status.authorization, isTrue);
+        expect(status.storage, isFalse);
+        expect(status.canEnrol, isFalse);
+      });
+
+      test(
+        'direct mode calls the v2 consents URL with the user id encoded',
+        () async {
+          const encodedUrl = '$v2Base/users/user%201%2F%C3%A4/consents';
+          final b = await Biometry.initialize(
+            token: 'test-token',
+            client: mockHttpClient,
+            userId: 'user 1/ä',
+          );
+          final sent = <http.Request>[];
+          when(mockHttpClient.send(any)).thenAnswer((invocation) async {
+            final request = invocation.positionalArguments[0] as http.Request;
+            sent.add(request);
+            return http.StreamedResponse(
+              bodyStream(
+                '{"data":{"user_id":"user 1/ä",'
+                '"authorization":true,"storage":true},"meta":{}}',
+              ),
+              200,
+            );
+          });
+          Uri? getUri;
+          when(
+            mockHttpClient.get(any, headers: anyNamed('headers')),
+          ).thenAnswer((invocation) async {
+            getUri = invocation.positionalArguments[0] as Uri;
+            return http.Response(
+              '{"data":{"user_id":"user 1/ä","authorization":true,'
+              '"storage":true},"meta":{}}',
+              200,
+            );
+          });
+
+          await b.giveConsent();
+          await b.revokeConsent();
+          await b.getConsentStatus();
+
+          expect(sent.map((r) => r.url.toString()), [encodedUrl, encodedUrl]);
+          expect(sent.map((r) => r.method), ['PUT', 'PUT']);
+          expect(getUri.toString(), encodedUrl);
+        },
+      );
+
+      test('getConsentStatus throws when the API call fails', () async {
+        when(mockHttpClient.get(any, headers: anyNamed('headers'))).thenAnswer(
+          (_) async => http.Response('{"error":"unauthorized"}', 401),
+        );
+
+        expect(() => biometry.getConsentStatus(), throwsA(isA<Exception>()));
+      });
+    });
+
     group('client app headers', () {
       test(
         'are sent on session start and subsequent requests when provided',
@@ -806,7 +970,6 @@ void main() {
           final clientAppBiometry = await Biometry.initialize(
             token: 'test-token',
             userId: 'john-doe',
-            fullName: 'John Doe',
             client: client,
             clientAppName: 'MyApp',
             clientAppVersion: '3.2.1',
@@ -840,9 +1003,695 @@ void main() {
       });
     });
 
+    group('direct mode (no baseUrl)', () {
+      test('sends the token to the default API host on every call', () async {
+        final requests = <http.BaseRequest>[];
+        final client = MockClient();
+        when(client.send(any)).thenAnswer((invocation) async {
+          final request = invocation.positionalArguments[0] as http.BaseRequest;
+          requests.add(request);
+          final body = request.url.path.endsWith('/sessions')
+              ? '{"data":{"session_id":"s-1"}}'
+              : '{"data":{}}';
+          return http.StreamedResponse(bodyStream(body), 200);
+        });
+        when(
+          client.get(any, headers: anyNamed('headers')),
+        ).thenAnswer((_) async => http.Response('{"data":[]}', 200));
+
+        final direct = await Biometry.initialize(
+          token: 'test-token',
+          userId: 'john-doe',
+          client: client,
+        );
+        await direct.livenessCheck(video: mockFile);
+        await direct.getConsentApprovals();
+
+        expect(requests.map((r) => r.url.toString()), [
+          '$v2Base/sessions?warmup=true',
+          '$v2Base/liveness',
+        ]);
+        for (final r in requests) {
+          expect(r.headers['Authorization'], 'Bearer test-token');
+        }
+        final getCall = verify(
+          client.get(captureAny, headers: captureAnyNamed('headers')),
+        ).captured;
+        expect(getCall[0].toString(), '$v2Base/consents/my-approvals/john-doe');
+        expect(getCall[1], {'Authorization': 'Bearer test-token'});
+      });
+
+      test('keeps the /api-gateway/v2 URLs on every call', () async {
+        final requests = <http.BaseRequest>[];
+        final client = MockClient();
+        when(client.send(any)).thenAnswer((invocation) async {
+          final request = invocation.positionalArguments[0] as http.BaseRequest;
+          requests.add(request);
+          final path = request.url.path;
+          final body = path.endsWith('/sessions')
+              ? '{"data":{"session_id":"s-1"}}'
+              : path.endsWith('/documents/check')
+              ? '{"data":{"portrait_photo":"$validPortraitPhotoBase64"}}'
+              : '{"data":{}}';
+          return http.StreamedResponse(bodyStream(body), 200);
+        });
+        when(
+          client.get(any, headers: anyNamed('headers')),
+        ).thenAnswer((_) async => http.Response('{"data":[]}', 200));
+
+        final direct = await Biometry.initialize(
+          token: 'test-token',
+          userId: 'john-doe',
+          client: client,
+        );
+        await direct.docAuth();
+        await direct.enrolFace();
+        await direct.enrolVoice(videoFile: mockFile);
+        await direct.faceMatch();
+        await direct.livenessCheck(video: mockFile);
+        await direct.faceVerify(video: mockFile);
+        await direct.voiceVerify(video: mockFile);
+        await direct.deepfakeCheck(video: mockFile);
+        await direct.approveConsent(consentId: 'consent-abc');
+        await direct.endSession();
+        await direct.getConsentApprovals();
+
+        expect(requests.map((r) => r.url.toString()), [
+          '$v2Base/sessions?warmup=true',
+          '$v2Base/documents/check',
+          '$v2Base/enrollments/face',
+          '$v2Base/enrollments/voice',
+          '$v2Base/face-match',
+          '$v2Base/liveness',
+          '$v2Base/face-verify',
+          '$v2Base/voice-verify',
+          '$v2Base/deepfake/checks',
+          '$v2Base/consents/consent-abc/approve/john-doe',
+          '$v2Base/sessions/s-1/end',
+        ]);
+        expect(
+          verify(
+            client.get(captureAny, headers: anyNamed('headers')),
+          ).captured.single.toString(),
+          '$v2Base/consents/my-approvals/john-doe',
+        );
+      });
+
+      test(
+        'ignores paths, even invalid ones, with a debugPrint warning',
+        () async {
+          final printed = <String>[];
+          final originalDebugPrint = debugPrint;
+          debugPrint = (String? message, {int? wrapWidth}) {
+            if (message != null) printed.add(message);
+          };
+          addTearDown(() => debugPrint = originalDebugPrint);
+
+          final direct = await Biometry.initialize(
+            token: 'test-token',
+            userId: 'john-doe',
+            paths: const {
+              ProxyOperation.liveness: 'not-a-path',
+              ProxyOperation.startSession: '/start',
+            },
+            client: mockHttpClient,
+          );
+          await direct.livenessCheck(video: mockFile);
+
+          expect(
+            printed.where((m) => m.contains('paths only apply with baseUrl')),
+            hasLength(1),
+          );
+          final urls = verify(mockHttpClient.send(captureAny)).captured
+              .map((r) => (r as http.BaseRequest).url.toString())
+              .toList();
+          expect(urls.sublist(urls.length - 2), [
+            '$v2Base/sessions?warmup=true',
+            '$v2Base/liveness',
+          ]);
+        },
+      );
+
+      test(
+        'throws ArgumentError when there is no token and no baseUrl',
+        () async {
+          final client = MockClient();
+          await expectLater(
+            Biometry.initialize(userId: 'john-doe', client: client),
+            throwsA(isA<ArgumentError>()),
+          );
+          await expectLater(
+            Biometry.initialize(token: '', userId: 'john-doe', client: client),
+            throwsA(isA<ArgumentError>()),
+          );
+          verifyNever(client.send(any));
+        },
+      );
+
+      test(
+        'ignores headers and headersProvider, with a debugPrint warning',
+        () async {
+          final printed = <String>[];
+          final originalDebugPrint = debugPrint;
+          debugPrint = (String? message, {int? wrapWidth}) {
+            if (message != null) printed.add(message);
+          };
+          addTearDown(() => debugPrint = originalDebugPrint);
+
+          final requests = <http.BaseRequest>[];
+          final client = MockClient();
+          when(client.send(any)).thenAnswer((invocation) async {
+            final request =
+                invocation.positionalArguments[0] as http.BaseRequest;
+            requests.add(request);
+            final body = request.url.path.endsWith('/sessions')
+                ? '{"data":{"session_id":"s-1"}}'
+                : '{"data":{}}';
+            return http.StreamedResponse(bodyStream(body), 200);
+          });
+          when(
+            client.get(any, headers: anyNamed('headers')),
+          ).thenAnswer((_) async => http.Response('{"data":[]}', 200));
+          var providerCalls = 0;
+
+          final direct = await Biometry.initialize(
+            token: 'test-token',
+            userId: 'john-doe',
+            headers: {'Authorization': 'Bearer app-jwt', 'X-App': '1'},
+            headersProvider: () {
+              providerCalls++;
+              return {'X-Provided': '1'};
+            },
+            client: client,
+          );
+          await direct.livenessCheck(video: mockFile);
+          await direct.getConsentApprovals();
+
+          expect(
+            printed.where((m) => m.contains('only apply with baseUrl')),
+            hasLength(1),
+          );
+          expect(providerCalls, 0);
+          for (final r in requests) {
+            expect(r.url.toString(), startsWith(v2Base));
+            expect(r.headers['Authorization'], 'Bearer test-token');
+            expect(r.headers.containsKey('X-App'), isFalse);
+            expect(r.headers.containsKey('X-Provided'), isFalse);
+          }
+          final getHeaders =
+              verify(
+                    client.get(any, headers: captureAnyNamed('headers')),
+                  ).captured.single
+                  as Map<String, String>;
+          expect(getHeaders, {'Authorization': 'Bearer test-token'});
+        },
+      );
+
+      test('does not warn without headers in direct mode', () async {
+        final printed = <String>[];
+        final originalDebugPrint = debugPrint;
+        debugPrint = (String? message, {int? wrapWidth}) {
+          if (message != null) printed.add(message);
+        };
+        addTearDown(() => debugPrint = originalDebugPrint);
+
+        await Biometry.initialize(
+          token: 'test-token',
+          userId: 'john-doe',
+          headers: const {},
+          client: mockHttpClient,
+        );
+        expect(
+          printed.where((m) => m.contains('only apply with baseUrl')),
+          isEmpty,
+        );
+      });
+
+      test(
+        'fullName is optional, deprecated and kept on the instance',
+        () async {
+          // ignore: deprecated_member_use_from_same_package
+          expect(biometry.fullName, 'John Doe');
+
+          final noName = await Biometry.initialize(
+            token: 'test-token',
+            userId: 'john-doe',
+            client: mockHttpClient,
+          );
+          // ignore: deprecated_member_use_from_same_package
+          expect(noName.fullName, '');
+        },
+      );
+    });
+
+    group('proxy mode (baseUrl)', () {
+      const proxy = 'https://app.example.com/biometry';
+
+      late MockClient client;
+      late List<http.BaseRequest> requests;
+
+      setUp(() {
+        client = MockClient();
+        requests = [];
+        when(client.send(any)).thenAnswer((invocation) async {
+          final request = invocation.positionalArguments[0] as http.BaseRequest;
+          requests.add(request);
+          final url = request.url.toString();
+          if (url.contains('/api-gateway/')) {
+            fail('Proxy request kept the /api-gateway prefix: $url');
+          }
+          if (request.url.query == 'warmup=true') {
+            return http.StreamedResponse(
+              bodyStream('{"data":{"session_id":"s-proxy"}}'),
+              200,
+            );
+          }
+          if (request.url.path.endsWith('/documents/check')) {
+            return http.StreamedResponse(
+              bodyStream(
+                '{"data":{"portrait_photo":"$validPortraitPhotoBase64"}}',
+              ),
+              200,
+            );
+          }
+          if (url.startsWith('$proxy/')) {
+            return http.StreamedResponse(bodyStream('{"data":{}}'), 200);
+          }
+          fail('Request left the proxy: $url');
+        });
+        when(
+          client.get(any, headers: anyNamed('headers')),
+        ).thenAnswer((_) async => http.Response('{"data":[]}', 200));
+      });
+
+      test(
+        'sends every request to baseUrl with no Authorization header',
+        () async {
+          final b = await Biometry.initialize(
+            baseUrl: proxy,
+            userId: 'john-doe',
+            client: client,
+          );
+          expect(b.sessionId, 's-proxy');
+
+          await b.livenessCheck(video: mockFile);
+          await b.faceVerify(video: mockFile);
+          await b.approveConsent(consentId: 'consent-abc');
+          await b.endSession();
+          await b.getConsentApprovals();
+
+          expect(requests.map((r) => r.url.toString()), [
+            '$proxy/sessions?warmup=true',
+            '$proxy/liveness',
+            '$proxy/face-verify',
+            '$proxy/consents/consent-abc/approve/john-doe',
+            '$proxy/sessions/s-proxy/end',
+          ]);
+          for (final r in requests) {
+            expect(
+              r.headers.containsKey('Authorization'),
+              isFalse,
+              reason: '${r.url} must not carry an Authorization header',
+            );
+          }
+          final getCall = verify(
+            client.get(captureAny, headers: captureAnyNamed('headers')),
+          ).captured;
+          expect(
+            getCall[0].toString(),
+            '$proxy/consents/my-approvals/john-doe',
+          );
+          expect((getCall[1] as Map).containsKey('Authorization'), isFalse);
+        },
+      );
+
+      test(
+        'consent methods throw StateError without sending a request',
+        () async {
+          final b = await Biometry.initialize(
+            baseUrl: proxy,
+            userId: 'john-doe',
+            client: client,
+          );
+          requests.clear();
+          clearInteractions(client);
+
+          final calls = <String, Future<ConsentStatus> Function()>{
+            'giveConsent': b.giveConsent,
+            'revokeConsent': b.revokeConsent,
+            'getConsentStatus': b.getConsentStatus,
+          };
+          for (final entry in calls.entries) {
+            await expectLater(
+              entry.value(),
+              throwsA(
+                isA<StateError>().having(
+                  (e) => e.message,
+                  'message',
+                  allOf(
+                    startsWith('${entry.key} is not available in proxy mode'),
+                    contains('POST /onboarding/consent'),
+                  ),
+                ),
+              ),
+            );
+          }
+
+          expect(requests, isEmpty);
+          verifyNever(client.send(any));
+          verifyNever(client.get(any, headers: anyNamed('headers')));
+        },
+      );
+
+      test('consent methods throw StateError even with a token', () async {
+        final b = await Biometry.initialize(
+          token: 'test-token',
+          baseUrl: proxy,
+          userId: 'john-doe',
+          client: client,
+        );
+        requests.clear();
+
+        await expectLater(b.giveConsent(), throwsStateError);
+        await expectLater(b.revokeConsent(), throwsStateError);
+        await expectLater(b.getConsentStatus(), throwsStateError);
+        expect(requests, isEmpty);
+      });
+
+      test('sends custom headers on every request', () async {
+        final b = await Biometry.initialize(
+          baseUrl: '$proxy/',
+          userId: 'john-doe',
+          headers: {'X-App-Session': 'app-session-1'},
+          clientAppName: 'MyApp',
+          client: client,
+        );
+        await b.livenessCheck(video: mockFile);
+        await b.getConsentApprovals();
+
+        expect(
+          requests.first.url.toString(),
+          '$proxy/sessions?warmup=true',
+          reason: 'trailing slash on baseUrl is dropped',
+        );
+        for (final r in requests) {
+          expect(r.headers['X-App-Session'], 'app-session-1');
+          expect(r.headers['X-Client-App'], 'MyApp');
+          expect(r.headers.containsKey('Authorization'), isFalse);
+        }
+        final getHeaders =
+            verify(
+                  client.get(any, headers: captureAnyNamed('headers')),
+                ).captured.single
+                as Map<String, String>;
+        expect(getHeaders['X-App-Session'], 'app-session-1');
+      });
+
+      test(
+        'headersProvider is called before every request, after headers',
+        () async {
+          var calls = 0;
+          final b = await Biometry.initialize(
+            baseUrl: proxy,
+            userId: 'john-doe',
+            headers: {'Authorization': 'Bearer static', 'X-Static': 's'},
+            headersProvider: () async => {
+              'authorization': 'Bearer jwt-${++calls}',
+            },
+            client: client,
+          );
+          await b.livenessCheck(video: mockFile);
+          await b.getConsentApprovals();
+
+          expect(calls, 3);
+          expect(requests.map((r) => r.headers['Authorization']), [
+            'Bearer jwt-1',
+            'Bearer jwt-2',
+          ]);
+          expect(requests.every((r) => r.headers['X-Static'] == 's'), isTrue);
+          final getHeaders =
+              verify(
+                    client.get(any, headers: captureAnyNamed('headers')),
+                  ).captured.single
+                  as Map<String, String>;
+          expect(getHeaders, {
+            'X-Static': 's',
+            'authorization': 'Bearer jwt-3',
+          });
+        },
+      );
+
+      test('a synchronous headersProvider works too', () async {
+        await Biometry.initialize(
+          baseUrl: proxy,
+          userId: 'john-doe',
+          headersProvider: () => {'X-App-Session': 'sync'},
+          client: client,
+        );
+        expect(requests.single.headers['X-App-Session'], 'sync');
+      });
+
+      test('a custom Authorization header replaces the token header', () async {
+        final b = await Biometry.initialize(
+          token: 'project-token',
+          baseUrl: proxy,
+          userId: 'john-doe',
+          headers: {'authorization': 'Bearer app-user-jwt'},
+          client: client,
+        );
+        await b.getConsentApprovals();
+
+        final r = requests.single;
+        expect(r.headers['Authorization'], 'Bearer app-user-jwt');
+        final getHeaders =
+            verify(
+                  client.get(any, headers: captureAnyNamed('headers')),
+                ).captured.single
+                as Map<String, String>;
+        expect(getHeaders, {'authorization': 'Bearer app-user-jwt'});
+      });
+
+      test('sends the token to baseUrl when both are set', () async {
+        await Biometry.initialize(
+          token: 'project-token',
+          baseUrl: proxy,
+          userId: 'john-doe',
+          client: client,
+        );
+        expect(requests.single.url.toString(), '$proxy/sessions?warmup=true');
+        expect(
+          requests.single.headers['Authorization'],
+          'Bearer project-token',
+        );
+      });
+
+      test('uses the v2 paths without the /api-gateway/v2 prefix', () async {
+        final b = await Biometry.initialize(
+          baseUrl: proxy,
+          userId: 'john-doe',
+          client: client,
+        );
+        await b.docAuth();
+        await b.enrolFace();
+        await b.enrolVoice(videoFile: mockFile);
+        await b.faceMatch();
+        await b.livenessCheck(video: mockFile);
+        await b.faceVerify(video: mockFile);
+        await b.voiceVerify(video: mockFile);
+        await b.deepfakeCheck(video: mockFile);
+        await b.approveConsent(consentId: 'consent-abc');
+        await b.endSession();
+        await b.getConsentApprovals();
+
+        expect(requests.map((r) => r.url.toString()), [
+          '$proxy/sessions?warmup=true',
+          '$proxy/documents/check',
+          '$proxy/enrollments/face',
+          '$proxy/enrollments/voice',
+          '$proxy/face-match',
+          '$proxy/liveness',
+          '$proxy/face-verify',
+          '$proxy/voice-verify',
+          '$proxy/deepfake/checks',
+          '$proxy/consents/consent-abc/approve/john-doe',
+          '$proxy/sessions/s-proxy/end',
+        ]);
+        expect(
+          verify(
+            client.get(captureAny, headers: anyNamed('headers')),
+          ).captured.single.toString(),
+          '$proxy/consents/my-approvals/john-doe',
+        );
+      });
+
+      test('defaultProxyPaths covers every operation', () {
+        expect(
+          Biometry.defaultProxyPaths.keys.toSet(),
+          ProxyOperation.values.toSet(),
+        );
+      });
+
+      test(
+        'paths overrides some routes and fills placeholders encoded',
+        () async {
+          final b = await Biometry.initialize(
+            baseUrl: proxy,
+            userId: 'john doe@x',
+            paths: const {
+              ProxyOperation.startSession: '/start',
+              ProxyOperation.endSession: '/s/{session_id}/finish',
+              ProxyOperation.approveConsent: '/users/{user_id}/ok/{consent_id}',
+              ProxyOperation.getConsentApprovals: '/users/{user_id}/consents',
+            },
+            client: client,
+          );
+          await b.livenessCheck(video: mockFile);
+          await b.approveConsent(consentId: 'consent a/b');
+          await b.endSession();
+          await b.getConsentApprovals();
+
+          expect(requests.map((r) => r.url.toString()), [
+            '$proxy/start?warmup=true',
+            '$proxy/liveness',
+            '$proxy/users/john%20doe%40x/ok/consent%20a%2Fb',
+            '$proxy/s/s-proxy/finish',
+          ]);
+          expect(
+            verify(
+              client.get(captureAny, headers: anyNamed('headers')),
+            ).captured.single.toString(),
+            '$proxy/users/john%20doe%40x/consents',
+          );
+        },
+      );
+
+      test('rejects invalid paths before any request', () async {
+        const bad = <ProxyOperation, String>{
+          ProxyOperation.liveness: 'liveness',
+          ProxyOperation.faceVerify: '/face-verify?x=1',
+          ProxyOperation.voiceVerify: '/voice-verify#a',
+          ProxyOperation.deepfakeCheck: '/deepfake/{session_id}',
+          ProxyOperation.startSession: '/sessions/{',
+        };
+        const badEndSession = [
+          '/sessions/end',
+          '/sessions/{sessionId}/end',
+          '/sessions/{session_id}/{session_id}',
+          '/sessions/{session_id}}/end',
+        ];
+        final cases = [
+          ...bad.entries,
+          ...badEndSession.map((p) => MapEntry(ProxyOperation.endSession, p)),
+          const MapEntry(
+            ProxyOperation.approveConsent,
+            '/consents/{consent_id}/approve',
+          ),
+        ];
+        for (final c in cases) {
+          await expectLater(
+            Biometry.initialize(
+              baseUrl: proxy,
+              userId: 'john-doe',
+              paths: {c.key: c.value},
+              client: client,
+            ),
+            throwsA(
+              isA<ArgumentError>()
+                  .having(
+                    (e) => e.name,
+                    'name',
+                    'paths[ProxyOperation.${c.key.name}]',
+                  )
+                  .having((e) => e.invalidValue, 'invalidValue', c.value),
+            ),
+            reason: '${c.key.name}: ${c.value}',
+          );
+        }
+        verifyNever(client.send(any));
+      });
+
+      test('rejects a baseUrl that is not an absolute http(s) URL', () async {
+        for (final bad in [
+          '',
+          'app.example.com',
+          'ftp://app.example.com',
+          'https://app.example.com?x=1',
+        ]) {
+          await expectLater(
+            Biometry.initialize(baseUrl: bad, userId: 'u', client: client),
+            throwsA(isA<ArgumentError>()),
+            reason: bad,
+          );
+        }
+        verifyNever(client.send(any));
+      });
+
+      group('http baseUrl', () {
+        tearDown(() => Biometry.debugReleaseModeOverride = null);
+
+        test('release builds refuse http except for this device', () async {
+          Biometry.debugReleaseModeOverride = true;
+          for (final bad in [
+            'http://app.example.com',
+            'http://10.0.2.2:8787',
+            'http://192.168.1.10:8787',
+            'http://app.localhost:8787',
+          ]) {
+            await expectLater(
+              Biometry.initialize(baseUrl: bad, userId: 'u', client: client),
+              throwsA(
+                isA<ArgumentError>().having(
+                  (e) => e.message,
+                  'message',
+                  contains('https'),
+                ),
+              ),
+              reason: bad,
+            );
+          }
+          verifyNever(client.send(any));
+          for (final ok in [
+            'http://localhost:8787',
+            'http://127.0.0.1:8787',
+            'http://[::1]:8787',
+          ]) {
+            when(client.send(any)).thenAnswer(
+              (_) async => http.StreamedResponse(
+                bodyStream('{"data":{"session_id":"s-local"}}'),
+                200,
+              ),
+            );
+            final biometry = await Biometry.initialize(
+              baseUrl: ok,
+              userId: 'u',
+              client: client,
+            );
+            expect(biometry.sessionId, 's-local', reason: ok);
+          }
+        });
+
+        test('debug builds accept any http address', () async {
+          Biometry.debugReleaseModeOverride = false;
+          when(client.send(any)).thenAnswer(
+            (_) async => http.StreamedResponse(
+              bodyStream('{"data":{"session_id":"s-emulator"}}'),
+              200,
+            ),
+          );
+          final biometry = await Biometry.initialize(
+            baseUrl: 'http://10.0.2.2:8787',
+            userId: 'u',
+            client: client,
+          );
+          expect(biometry.sessionId, 's-emulator');
+        });
+      });
+    });
+
     group('phrase utilities', () {
       test('phraseWords spells out each digit of the phrase', () {
-        biometry.resetPhrase();
+        // ignore: deprecated_member_use_from_same_package
+        Biometry.resetPhrase();
         final words = biometry.phraseWords.split(' ');
         const validWords = {
           'Zero', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven',
@@ -859,22 +1708,9 @@ void main() {
         }
       });
 
-      test('each instance keeps its own phrase', () async {
-        final other = await Biometry.initialize(
-          token: 'test-token',
-          client: mockHttpClient,
-          userId: 'jane-doe',
-          fullName: 'Jane Doe',
-        );
-        final before = biometry.phraseAsIntList;
-
-        other.resetPhrase();
-
-        expect(biometry.phraseAsIntList, before);
-      });
-
-      test('resetPhrase generates 7 unique digits', () {
-        biometry.resetPhrase();
+      test('resetPhrase generates 7 unique digits from 1-9', () {
+        // ignore: deprecated_member_use_from_same_package
+        Biometry.resetPhrase();
         final digits = biometry.phraseAsIntList.split(', ');
 
         expect(digits, hasLength(7));
@@ -883,6 +1719,263 @@ void main() {
           hasLength(7),
           reason: 'Phrase digits should all be unique',
         );
+        expect(digits, isNot(contains('0')));
+      });
+    });
+
+    group('setChallenge', () {
+      // _phrase is static, so leave a device-generated phrase behind for
+      // whichever test runs next.
+      tearDown(() {
+        // ignore: deprecated_member_use_from_same_package
+        Biometry.resetPhrase();
+      });
+
+      test('uses the given challenge exactly, including a leading zero', () {
+        Biometry.setChallenge('0712845');
+
+        expect(biometry.phrase, '0712845');
+        expect(biometry.phraseAsIntList, '0, 7, 1, 2, 8, 4, 5');
+        expect(biometry.phraseWords, 'Zero Seven One Two Eight Four Five');
+      });
+
+      test('accepts more than 7 digits and repeated digits', () {
+        Biometry.setChallenge('1123581321');
+        expect(biometry.phrase, '1123581321');
+      });
+
+      test('accepts up to 12 digits', () {
+        Biometry.setChallenge('123456789123');
+        expect(biometry.phrase, '123456789123');
+      });
+
+      test('a challenge set before initialize() survives it', () async {
+        Biometry.setChallenge('48719352');
+
+        final fresh = await Biometry.initialize(
+          token: 'test-token',
+          client: mockHttpClient,
+          userId: 'john-doe',
+        );
+
+        expect(fresh.phrase, '48719352');
+        expect(biometry.phrase, '48719352');
+      });
+
+      test(
+        'resetPhrase forgets the challenge, so initialize() generates again',
+        () async {
+          Biometry.setChallenge('48719352');
+          // ignore: deprecated_member_use_from_same_package
+          Biometry.resetPhrase();
+
+          final fresh = await Biometry.initialize(
+            token: 'test-token',
+            client: mockHttpClient,
+            userId: 'john-doe',
+          );
+
+          expect(fresh.phrase, isNot('48719352'));
+          expect(fresh.phrase, matches(RegExp(r'^[1-9]{7}$')));
+        },
+      );
+
+      test(
+        'clearChallenge forgets the challenge, so initialize() generates again',
+        () async {
+          Biometry.setChallenge('48719352');
+          Biometry.clearChallenge();
+          expect(biometry.phrase, isEmpty);
+
+          final fresh = await Biometry.initialize(
+            token: 'test-token',
+            client: mockHttpClient,
+            userId: 'john-doe',
+          );
+
+          expect(fresh.phrase, matches(RegExp(r'^[1-9]{7}$')));
+        },
+      );
+
+      test(
+        'the challenge stays set across liveness then voice verify',
+        () async {
+          when(mockHttpClient.send(any)).thenAnswer(
+            (_) async => http.StreamedResponse(bodyStream('{"data":{}}'), 200),
+          );
+
+          Biometry.setChallenge('48719352');
+          await biometry.livenessCheck(video: mockFile);
+          await biometry.voiceVerify(video: mockFile);
+
+          expect(biometry.phrase, '48719352');
+        },
+      );
+
+      test('challengeWords spells out a challenge without an instance', () {
+        expect(
+          Biometry.challengeWords('48719352'),
+          'Four Eight Seven One Nine Three Five Two',
+        );
+        expect(
+          Biometry.challengeWords('0712845'),
+          'Zero Seven One Two Eight Four Five',
+        );
+        expect(() => Biometry.challengeWords('123'), throwsArgumentError);
+        expect(() => Biometry.challengeWords('1234 5678'), throwsArgumentError);
+      });
+
+      test(
+        'sends the challenge as the phrase on liveness, face and voice verify',
+        () async {
+          final sentPhrases = <String, String>{};
+          when(mockHttpClient.send(any)).thenAnswer((invocation) async {
+            final request =
+                invocation.positionalArguments[0] as http.MultipartRequest;
+            final requestJson =
+                jsonDecode(request.fields['request']!) as Map<String, dynamic>;
+            sentPhrases[request.url.path.split('/').last] =
+                requestJson['phrase'] as String;
+            return http.StreamedResponse(bodyStream('{"data":{}}'), 200);
+          });
+
+          Biometry.setChallenge('9305718');
+          await biometry.livenessCheck(video: mockFile);
+          await biometry.faceVerify(video: mockFile);
+          await biometry.voiceVerify(video: mockFile);
+
+          const expected = 'Nine Three Zero Five Seven One Eight';
+          expect(sentPhrases, {
+            'liveness': expected,
+            'face-verify': expected,
+            'voice-verify': expected,
+          });
+        },
+      );
+
+      group('after clearChallenge', () {
+        setUp(Biometry.clearChallenge);
+
+        test('phraseWords throws instead of returning an empty phrase', () {
+          expect(() => biometry.phraseWords, throwsStateError);
+        });
+
+        test('livenessCheck throws without sending a request', () async {
+          clearInteractions(mockHttpClient);
+          await expectLater(
+            biometry.livenessCheck(video: mockFile),
+            throwsStateError,
+          );
+          verifyNever(mockHttpClient.send(any));
+        });
+
+        test('enrolVoice throws without sending a request', () async {
+          clearInteractions(mockHttpClient);
+          await expectLater(
+            biometry.enrolVoice(videoFile: mockFile),
+            throwsStateError,
+          );
+          verifyNever(mockHttpClient.send(any));
+        });
+
+        test('voiceVerify throws without sending a request', () async {
+          clearInteractions(mockHttpClient);
+          await expectLater(
+            biometry.voiceVerify(video: mockFile),
+            throwsStateError,
+          );
+          verifyNever(mockHttpClient.send(any));
+        });
+
+        test(
+          'faceVerify needs no challenge and sends an empty phrase',
+          () async {
+            String? sentPhrase;
+            when(mockHttpClient.send(any)).thenAnswer((invocation) async {
+              final request =
+                  invocation.positionalArguments[0] as http.MultipartRequest;
+              final requestJson =
+                  jsonDecode(request.fields['request']!)
+                      as Map<String, dynamic>;
+              sentPhrase = requestJson['phrase'] as String;
+              return http.StreamedResponse(bodyStream('{"data":{}}'), 200);
+            });
+
+            final response = await biometry.faceVerify(video: mockFile);
+
+            expect(response.statusCode, 200);
+            expect(sentPhrase, '');
+          },
+        );
+      });
+
+      for (final invalid in <String>[
+        '',
+        '123456', // too short
+        '1234567891234', // 13 digits: too long
+        '12345a7',
+        '1234 567',
+        '1,2,3,4,5,6,7',
+        ' 1234567',
+        'One Two Three Four Five Six Seven',
+        '１２３４５６７', // full-width digits are not ASCII 0-9
+      ]) {
+        test('rejects "$invalid" without changing the current phrase', () {
+          Biometry.setChallenge('2468013');
+
+          expect(() => Biometry.setChallenge(invalid), throwsArgumentError);
+          expect(biometry.phrase, '2468013');
+        });
+      }
+    });
+
+    group('device-generated challenge warning', () {
+      late DebugPrintCallback originalDebugPrint;
+      late List<String> printed;
+
+      setUp(() {
+        printed = <String>[];
+        originalDebugPrint = debugPrint;
+        debugPrint = (String? message, {int? wrapWidth}) {
+          if (message != null) printed.add(message);
+        };
+        Biometry.debugResetDeviceChallengeWarning();
+      });
+
+      tearDown(() {
+        debugPrint = originalDebugPrint;
+        // ignore: deprecated_member_use_from_same_package
+        Biometry.resetPhrase();
+      });
+
+      List<String> warnings() =>
+          printed.where((m) => m.contains('no replay protection')).toList();
+
+      Future<Biometry> init() => Biometry.initialize(
+        token: 'test-token',
+        client: mockHttpClient,
+        userId: 'john-doe',
+      );
+
+      test(
+        'warns once per process when initialize() generates the phrase',
+        () async {
+          Biometry.clearChallenge();
+          await init();
+          Biometry.clearChallenge();
+          await init();
+
+          expect(warnings(), hasLength(1));
+          expect(warnings().single, contains('/concepts/liveness-challenge/'));
+          expect(warnings().single, contains('Biometry.setChallenge()'));
+        },
+      );
+
+      test('does not warn when a challenge was set', () async {
+        Biometry.setChallenge('48719352');
+        await init();
+
+        expect(warnings(), isEmpty);
       });
     });
   });

@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:biometry/biometry.dart';
 import 'package:biometry/biometry_scanner_widget.dart';
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 
 /// How a result is presented in the results panel.
 enum ResultStatus { success, warning, failure }
@@ -58,22 +59,49 @@ class BiometryHomePageState extends State<BiometryHomePage>
     with SingleTickerProviderStateMixin {
   final _formKey = GlobalKey<FormState>();
   final TextEditingController _tokenController = TextEditingController();
-  final TextEditingController _fullNameController = TextEditingController();
+  final TextEditingController _baseUrlController = TextEditingController();
+  // Your app's own session token, sent to your backend proxy. The example
+  // proxy (biometry-web-sdk examples/proxy-server, ALLOW_DEMO_AUTH=1)
+  // accepts "demo-app-token".
+  final TextEditingController _appTokenController = TextEditingController();
   final TextEditingController _userIdController = TextEditingController();
+  // The user ticked the consent checkbox in this app.
+  bool _consentAgreed = false;
+  ConsentStatus? _consentStatus;
+  // The user ID the active session was initialized with; the User ID field
+  // may be edited afterwards, so completed requests use this one.
+  String? _sessionUserId;
+  // Users (per backend) with a consent request still running. Consent
+  // requests for one user run one at a time, even across Initialize: a slow
+  // Revoke from an old session would otherwise reach the server after the
+  // new session gave consent and withdraw it. Other users are not blocked.
+  final Set<String> _consentUsersInFlight = {};
+  String? get _consentKey => _sessionUserId == null
+      ? null
+      : '${_proxyBaseUrl ?? 'direct'}|$_sessionUserId';
+  bool get _consentInFlight => _consentUsersInFlight.contains(_consentKey);
+  // Set in proxy mode: your backend records consent, not the app.
+  String? _proxyBaseUrl;
+  Map<String, String>? _proxyHeaders;
 
   File? _capturedVideo;
   String _result = '';
   ResultStatus _resultStatus = ResultStatus.failure;
-  bool _isProcessing = false;
+  // Requests still running. Each request ends only its own count, so an
+  // old request finishing cannot hide the spinner of a newer one.
+  int _pendingRequests = 0;
+  bool get _isProcessing => _pendingRequests > 0;
   Biometry? _biometry;
   bool _isBiometryInitialized = false;
+  // Bumped on every Initialize tap, so a slower earlier call that finishes
+  // late cannot install its session or challenge over a newer one.
+  int _initGeneration = 0;
+  bool _isInitializing = false;
   late AnimationController _animationController;
   bool _showResultsPanel = false;
   bool _obscureToken = true;
-  // TODO: Recorded locally only. Enrollment checks an authorization/storage
-  // consent that the SDK can't currently record; send this agreement to the
-  // API once the backend/SDK adds a consent call for it.
-  bool _hasAgreedToConsent = false;
+  // Enrollment needs the user's authorization and storage consent.
+  bool get _canEnrol => _consentStatus?.canEnrol ?? false;
 
   @override
   void initState() {
@@ -87,7 +115,8 @@ class BiometryHomePageState extends State<BiometryHomePage>
   @override
   void dispose() {
     _tokenController.dispose();
-    _fullNameController.dispose();
+    _baseUrlController.dispose();
+    _appTokenController.dispose();
     _userIdController.dispose();
     _animationController.dispose();
     super.dispose();
@@ -95,13 +124,10 @@ class BiometryHomePageState extends State<BiometryHomePage>
 
   Future<void> _initializeBiometry() async {
     final token = _tokenController.text.trim();
-    if (token.isEmpty) {
-      _showSnackBar('Please enter a valid token.');
-      return;
-    }
-    final fullName = _fullNameController.text.trim();
-    if (fullName.isEmpty) {
-      _showSnackBar('Please enter your full name.');
+    final baseUrl = _baseUrlController.text.trim();
+    final appToken = _appTokenController.text.trim();
+    if (token.isEmpty && baseUrl.isEmpty) {
+      _showSnackBar('Enter a backend proxy URL, or a token for direct mode.');
       return;
     }
     final userId = _userIdController.text.trim();
@@ -109,21 +135,93 @@ class BiometryHomePageState extends State<BiometryHomePage>
       _showSnackBar('Please enter a user ID.');
       return;
     }
+    final generation = ++_initGeneration;
+    // Drop the previous session's challenge, so switching from proxy mode to
+    // direct mode never shows the old backend digits.
+    Biometry.clearChallenge();
+    // A recording made for the old challenge must not be sent with the new
+    // session and phrase, so drop it and require a new one.
+    final oldVideo = _capturedVideo;
+    // Hide the actions until this new session (and its challenge) is ready,
+    // so a failed re-initialize never leaves the old session usable.
+    setState(() {
+      _isInitializing = true;
+      _isBiometryInitialized = false;
+      _capturedVideo = null;
+      // The recorded consent and the ticked agreement belonged to the
+      // previous session's user.
+      _consentStatus = null;
+      _consentAgreed = false;
+      _sessionUserId = null;
+    });
+    if (oldVideo != null) {
+      try {
+        await oldVideo.delete();
+      } catch (_) {
+        // Already gone; nothing else to clean up.
+      }
+    }
     try {
-      _biometry = await Biometry.initialize(
-        token: token,
+      // Proxy mode: with a base URL the app holds no Biometry token; your
+      // backend adds it. The SDK calls the default proxy paths
+      // (Biometry.defaultProxyPaths, e.g. <baseUrl>/sessions and
+      // <baseUrl>/liveness), which the example proxy serves; pass `paths`
+      // if your backend uses other routes. Direct mode (token only) is for
+      // testing.
+      final appHeaders = baseUrl.isNotEmpty && appToken.isNotEmpty
+          ? {'Authorization': 'Bearer $appToken'}
+          : null;
+      final biometry = await Biometry.initialize(
+        token: token.isEmpty ? null : token,
+        baseUrl: baseUrl.isEmpty ? null : baseUrl,
         userId: userId,
-        fullName: fullName,
+        // Only used in proxy mode: your backend checks it to know the user.
+        headers: appHeaders,
       );
+      if (!mounted || generation != _initGeneration) return;
+      _proxyBaseUrl = baseUrl.isEmpty ? null : baseUrl;
+      _proxyHeaders = appHeaders;
+      if (baseUrl.isNotEmpty) {
+        // Proxy mode: the backend issues the liveness challenge for this
+        // session and writes its own copy into `phrase`, so show its digits.
+        final challenge =
+            await _fetchChallenge(baseUrl, appHeaders, biometry.sessionId);
+        if (!mounted || generation != _initGeneration) return;
+        Biometry.setChallenge(challenge);
+      }
       setState(() {
+        _biometry = biometry;
+        _sessionUserId = userId;
         _isBiometryInitialized = true;
-        _hasAgreedToConsent = false;
       });
 
       _showSnackBar('Biometry initialized successfully');
     } catch (e) {
+      if (!mounted || generation != _initGeneration) return;
       _showSnackBar('Failed to initialize Biometry: $e');
+    } finally {
+      if (mounted && generation == _initGeneration) {
+        setState(() {
+          _isInitializing = false;
+        });
+      }
     }
+  }
+
+  /// Asks the backend proxy for this session's liveness challenge
+  /// (biometry-web-sdk examples/proxy-server: `POST /challenge`). The caller
+  /// installs it with Biometry.setChallenge once the session is still current.
+  Future<String> _fetchChallenge(
+      String baseUrl, Map<String, String>? headers, String sessionId) async {
+    final response = await http.post(
+      Uri.parse('${baseUrl.replaceFirst(RegExp(r'/+$'), '')}/challenge'),
+      headers: {...?headers, 'content-type': 'application/json'},
+      body: jsonEncode({'session_id': sessionId}),
+    );
+    if (response.statusCode != 200) {
+      throw Exception('Could not get a liveness challenge: ${response.body}');
+    }
+    return jsonDecode(response.body)['challenge'] as String;
   }
 
   // method to handle biometric operations
@@ -145,11 +243,10 @@ class BiometryHomePageState extends State<BiometryHomePage>
       _showSnackBar('Please scan a person first.');
       return;
     }
-    setState(() {
-      _isProcessing = true;
-      _result = '';
-      _animationController.forward();
-    });
+    // A request started for one session must not show its result after
+    // Initialize has replaced that session.
+    final generation = _initGeneration;
+    _beginRequest();
     try {
       // The SDK throws on any non-2xx status, so a returned response only
       // means the request went through. When the body carries a `decision`
@@ -157,11 +254,12 @@ class BiometryHomePageState extends State<BiometryHomePage>
       final response = await operationCallback();
       final decision = _decisionOf(response.body);
       if (decision == null) {
-        _setResult('$successMessage\n${_formatBody(response.body)}',
+        _setResult(generation, '$successMessage\n${_formatBody(response.body)}',
             status: ResultStatus.success);
       } else {
         final reasons = decision.reasons.map((r) => '• $r').join('\n');
         _setResult(
+          generation,
           '$successMessage — decision: ${decision.status.toUpperCase()}'
           '${reasons.isEmpty ? '' : '\n$reasons'}'
           '\n\n${_formatBody(response.body)}',
@@ -169,33 +267,152 @@ class BiometryHomePageState extends State<BiometryHomePage>
         );
       }
     } on BiometryApiException catch (e) {
-      _setResult('$errorMessage (HTTP ${e.statusCode})\n${_formatBody(e.body)}',
+      _setResult(generation,
+          '$errorMessage (HTTP ${e.statusCode})\n${_formatBody(e.body)}',
           status: ResultStatus.failure);
     } on BiometryException catch (e) {
-      _setResult('$errorMessage: ${e.message}', status: ResultStatus.failure);
+      _setResult(generation, '$errorMessage: ${e.message}',
+          status: ResultStatus.failure);
     } on SocketException catch (e) {
-      _setResult('Network error: ${e.message}', status: ResultStatus.failure);
+      _setResult(generation, 'Network error: ${e.message}',
+          status: ResultStatus.failure);
     } on HttpException catch (e) {
-      _setResult('Network error: ${e.message}', status: ResultStatus.failure);
+      _setResult(generation, 'Network error: ${e.message}',
+          status: ResultStatus.failure);
     } on FormatException catch (e) {
-      _setResult('Invalid response format: ${e.message}',
+      _setResult(generation, 'Invalid response format: ${e.message}',
           status: ResultStatus.failure);
     } catch (e) {
-      _setResult('Unexpected error: $e', status: ResultStatus.failure);
+      _setResult(generation, 'Unexpected error: $e',
+          status: ResultStatus.failure);
     } finally {
-      setState(() {
-        _isProcessing = false;
-        _animationController.reverse();
-      });
+      _endRequest();
     }
   }
 
-  void _setResult(String text, {required ResultStatus status}) {
+  void _beginRequest() {
+    setState(() {
+      _pendingRequests++;
+      _result = '';
+      _animationController.forward();
+    });
+  }
+
+  void _endRequest() {
+    _pendingRequests--;
+    if (!mounted) return;
+    setState(() {
+      if (_pendingRequests == 0) _animationController.reverse();
+    });
+  }
+
+  /// Shows [text] as the result with [status], unless the request belonged
+  /// to a session that Initialize has since replaced.
+  void _setResult(int generation, String text, {required ResultStatus status}) {
+    if (!mounted || generation != _initGeneration) return;
     setState(() {
       _result = text;
       _resultStatus = status;
       _showResultsPanel = true;
     });
+  }
+
+  /// Gives or withdraws the user's authorization and storage consent, or
+  /// reads it back. Enrollment needs both consents (403 without them).
+  /// Returns true when the operation succeeded and its result was shown.
+  Future<bool> _runConsentOperation(
+      Future<ConsentStatus> Function() operation, String action) async {
+    if (_biometry == null || !_isBiometryInitialized) {
+      _showSnackBar('Biometry is not initialized.');
+      return false;
+    }
+    final key = _consentKey;
+    if (key == null) return false;
+    if (_consentUsersInFlight.contains(key)) {
+      _showSnackBar('A consent request for this user is still running.');
+      return false;
+    }
+    // A consent request started for one session must not publish its result
+    // after Initialize has replaced that session.
+    final generation = _initGeneration;
+    _consentUsersInFlight.add(key);
+    _beginRequest();
+    try {
+      final status = await operation();
+      if (!mounted || generation != _initGeneration) return false;
+      setState(() {
+        _consentStatus = status;
+        _resultStatus =
+            status.canEnrol ? ResultStatus.success : ResultStatus.warning;
+        _result = 'Consent for ${status.userId}\n\n'
+            '  • Authorization: ${status.authorization ? 'given' : 'not given'}\n'
+            '  • Storage: ${status.storage ? 'given' : 'not given'}\n\n'
+            '${status.canEnrol ? 'Ready to enroll.' : 'Enrollment needs both consents.'}';
+        _showResultsPanel = true;
+      });
+      return true;
+    } catch (e) {
+      _setResult(generation, 'Failed to $action consent: $e',
+          status: ResultStatus.failure);
+      return false;
+    } finally {
+      // Release the guard only if this request still owns it; a newer
+      // session's request may be running and keeps its own guard.
+      _consentUsersInFlight.remove(key);
+      _endRequest();
+    }
+  }
+
+  Future<void> _giveConsent() async {
+    if (!_consentAgreed) {
+      _showSnackBar('Tick the consent checkbox first.');
+      return;
+    }
+    final proxy = _proxyBaseUrl;
+    if (proxy != null) {
+      await _runConsentOperation(() => _recordConsentOnBackend(proxy), 'give');
+      return;
+    }
+    await _runConsentOperation(() => _biometry!.giveConsent(), 'give');
+  }
+
+  /// Proxy mode: the example proxy (biometry-web-sdk examples/proxy-server)
+  /// does not forward the SDK's consent calls; it records consent for the
+  /// signed-in user itself (`POST /onboarding/consent`).
+  Future<ConsentStatus> _recordConsentOnBackend(String baseUrl) async {
+    final userId = _sessionUserId;
+    if (userId == null) {
+      throw StateError('Biometry is not initialized.');
+    }
+    final response = await http.post(
+      Uri.parse(
+          '${baseUrl.replaceFirst(RegExp(r'/+$'), '')}/onboarding/consent'),
+      headers: {...?_proxyHeaders, 'content-type': 'application/json'},
+      body: jsonEncode({'accepted': true}),
+    );
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw Exception('${response.statusCode} ${response.body}');
+    }
+    return ConsentStatus(userId: userId, authorization: true, storage: true);
+  }
+
+  Future<void> _checkConsent() async {
+    if (_proxyBaseUrl != null) {
+      _showSnackBar('In proxy mode your backend records and checks consent.');
+      return;
+    }
+    await _runConsentOperation(() => _biometry!.getConsentStatus(), 'fetch');
+  }
+
+  Future<void> _revokeConsent() async {
+    if (_proxyBaseUrl != null) {
+      _showSnackBar('In proxy mode your backend records and revokes consent.');
+      return;
+    }
+    final revoked =
+        await _runConsentOperation(() => _biometry!.revokeConsent(), 'revoke');
+    if (!revoked || !mounted) return;
+    setState(() => _consentAgreed = false);
   }
 
   /// Reads the `decision` object (at the top level or under `data`) from a
@@ -279,17 +496,22 @@ class BiometryHomePageState extends State<BiometryHomePage>
   }
 
   Future<void> _endSession() async {
+    // Remember this session's video now: by the time the request finishes,
+    // Initialize may have started a new session with its own video.
+    final video = _capturedVideo;
     await _executeBiometricOperation(
       operationCallback: () => _biometry!.endSession(),
       successMessage: 'Session ended',
       errorMessage: 'Failed to end session',
     );
-    // endSession() already deletes captures in the temp directory; delete
-    // the video here too in case it was stored elsewhere.
-    if (_capturedVideo != null) {
-      if (await _capturedVideo!.exists()) {
-        await _capturedVideo!.delete();
-      }
+    // Clear captured video for security
+    if (video == null) return;
+    try {
+      await video.delete();
+    } catch (_) {
+      // Initialize already deleted it.
+    }
+    if (mounted && _capturedVideo == video) {
       setState(() {
         _capturedVideo = null;
       });
@@ -376,6 +598,7 @@ class BiometryHomePageState extends State<BiometryHomePage>
       return;
     }
     final phrase = _biometry!.phraseAsIntList;
+    final generation = _initGeneration;
     final captured = await showModalBottomSheet<File?>(
       backgroundColor: AppTheme.primaryColor,
       context: context,
@@ -434,6 +657,18 @@ class BiometryHomePageState extends State<BiometryHomePage>
         );
       },
     );
+    if (captured != null && (!mounted || generation != _initGeneration)) {
+      // Recorded for the old session's phrase; it must not be sent with
+      // the new session.
+      try {
+        await captured.delete();
+      } catch (_) {
+        // Already gone.
+      }
+      if (mounted) _showSnackBar('Session changed; please scan again.');
+      return;
+    }
+    if (!mounted) return;
     if (captured != null) {
       setState(() {
         _capturedVideo = captured;
@@ -564,12 +799,58 @@ class BiometryHomePageState extends State<BiometryHomePage>
                           ),
                           const SizedBox(height: 16),
                           TextFormField(
+                            controller: _baseUrlController,
+                            decoration: InputDecoration(
+                              labelText: 'Backend proxy URL (recommended)',
+                              hintText: 'https://your-backend.example.com',
+                              labelStyle:
+                                  TextStyle(color: AppTheme.textColorSecondary),
+                              prefixIcon:
+                                  Icon(Icons.dns, color: AppTheme.accentColor),
+                              filled: true,
+                              fillColor: const Color(0xFF1F2937),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(12),
+                                borderSide: BorderSide.none,
+                              ),
+                              contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 16, vertical: 12),
+                            ),
+                            style: const TextStyle(color: Colors.white),
+                            keyboardType: TextInputType.url,
+                            textInputAction: TextInputAction.next,
+                          ),
+                          const SizedBox(height: 12),
+                          TextFormField(
+                            controller: _appTokenController,
+                            decoration: InputDecoration(
+                              labelText:
+                                  'App token for your backend (proxy mode)',
+                              hintText: 'demo-app-token',
+                              labelStyle:
+                                  TextStyle(color: AppTheme.textColorSecondary),
+                              prefixIcon:
+                                  Icon(Icons.lock, color: AppTheme.accentColor),
+                              filled: true,
+                              fillColor: const Color(0xFF1F2937),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(12),
+                                borderSide: BorderSide.none,
+                              ),
+                              contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 16, vertical: 12),
+                            ),
+                            style: const TextStyle(color: Colors.white),
+                            textInputAction: TextInputAction.next,
+                          ),
+                          const SizedBox(height: 12),
+                          TextFormField(
                             controller: _tokenController,
                             obscureText: _obscureToken,
                             enableSuggestions: false,
                             autocorrect: false,
                             decoration: InputDecoration(
-                              labelText: 'Token',
+                              labelText: 'Token (direct mode, testing only)',
                               labelStyle:
                                   TextStyle(color: AppTheme.textColorSecondary),
                               prefixIcon: Icon(Icons.vpn_key,
@@ -597,35 +878,9 @@ class BiometryHomePageState extends State<BiometryHomePage>
                             ),
                             style: const TextStyle(color: Colors.white),
                             validator: (value) {
-                              if (value == null || value.trim().isEmpty) {
-                                return 'Please enter your token';
-                              }
-                              return null;
-                            },
-                            textInputAction: TextInputAction.next,
-                          ),
-                          const SizedBox(height: 12),
-                          TextFormField(
-                            controller: _fullNameController,
-                            decoration: InputDecoration(
-                              labelText: 'Full Name',
-                              labelStyle:
-                                  TextStyle(color: AppTheme.textColorSecondary),
-                              prefixIcon: Icon(Icons.person,
-                                  color: AppTheme.accentColor),
-                              filled: true,
-                              fillColor: const Color(0xFF1F2937),
-                              border: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(12),
-                                borderSide: BorderSide.none,
-                              ),
-                              contentPadding: const EdgeInsets.symmetric(
-                                  horizontal: 16, vertical: 12),
-                            ),
-                            style: const TextStyle(color: Colors.white),
-                            validator: (value) {
-                              if (value == null || value.trim().isEmpty) {
-                                return 'Please enter your full name';
+                              if ((value == null || value.trim().isEmpty) &&
+                                  _baseUrlController.text.trim().isEmpty) {
+                                return 'Enter a token or a backend proxy URL';
                               }
                               return null;
                             },
@@ -661,7 +916,8 @@ class BiometryHomePageState extends State<BiometryHomePage>
                           const SizedBox(height: 16),
                           _buildActionButton(
                             label: 'Initialize Biometry',
-                            onPressed: _initializeBiometry,
+                            onPressed:
+                                _isInitializing ? null : _initializeBiometry,
                             icon: Icons.start,
                             tooltip: 'Start the biometric session',
                           ),
@@ -687,22 +943,77 @@ class BiometryHomePageState extends State<BiometryHomePage>
                             ),
                             const SizedBox(height: 8),
                             const Text(
-                              'I agree to the processing of my biometric data '
-                              'for identity verification.',
+                              'Enrollment requires the user\'s authorization and '
+                              'storage consent to process and store their biometric '
+                              'data. Ask for it before enrolling. In proxy mode your '
+                              'backend records it (Give Consent calls its POST '
+                              '/onboarding/consent). Custom consent templates do not '
+                              'unlock enrollment.',
                               style: TextStyle(
                                 color: Color(0xFF9CA3AF),
                                 fontSize: 14,
                               ),
                             ),
-                            const SizedBox(height: 12),
-                            _buildActionButton(
-                              label: _hasAgreedToConsent ? 'Agreed' : 'I Agree',
-                              icon: Icons.check_circle,
-                              onPressed: _hasAgreedToConsent
+                            const SizedBox(height: 8),
+                            CheckboxListTile(
+                              value: _consentAgreed,
+                              onChanged: _consentInFlight
                                   ? null
-                                  : () => setState(
-                                      () => _hasAgreedToConsent = true),
-                              tooltip: 'Agree to biometric data processing',
+                                  : (value) => setState(
+                                      () => _consentAgreed = value ?? false),
+                              activeColor: AppTheme.accentColor,
+                              contentPadding: EdgeInsets.zero,
+                              controlAffinity: ListTileControlAffinity.leading,
+                              title: const Text(
+                                'I agree that Biometry may process and store my '
+                                'biometric data to verify my identity.',
+                                style: TextStyle(color: Colors.white),
+                              ),
+                            ),
+                            if (_consentStatus != null)
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 8),
+                                child: Text(
+                                  _consentStatus!.canEnrol
+                                      ? 'Consent recorded: ready to enroll.'
+                                      : 'Consent not recorded: enrollment will fail.',
+                                  style: TextStyle(
+                                    color: _consentStatus!.canEnrol
+                                        ? AppTheme.accentColor
+                                        : const Color(0xFFF87171),
+                                  ),
+                                ),
+                              ),
+                            _buildActionButton(
+                              label: 'Give Consent',
+                              icon: Icons.check_circle,
+                              onPressed: _consentInFlight ? null : _giveConsent,
+                              tooltip:
+                                  'Record the user\'s authorization and storage consent',
+                            ),
+                            _buildActionButton(
+                              label: 'Check Consent',
+                              icon: Icons.fact_check,
+                              // Proxy mode: the SDK's consent calls throw;
+                              // your backend checks consent instead.
+                              onPressed:
+                                  _proxyBaseUrl == null && !_consentInFlight
+                                      ? _checkConsent
+                                      : null,
+                              tooltip: _proxyBaseUrl == null
+                                  ? 'Show the consent recorded for this user'
+                                  : 'In proxy mode your backend checks consent',
+                            ),
+                            _buildActionButton(
+                              label: 'Revoke Consent',
+                              icon: Icons.block,
+                              onPressed:
+                                  _proxyBaseUrl == null && !_consentInFlight
+                                      ? _revokeConsent
+                                      : null,
+                              tooltip: _proxyBaseUrl == null
+                                  ? 'Withdraw both consents'
+                                  : 'In proxy mode your backend withdraws consent',
                             ),
                           ],
                         ),
@@ -796,23 +1107,21 @@ class BiometryHomePageState extends State<BiometryHomePage>
                             ),
                             _buildActionButton(
                               label: 'Enroll Face',
-                              onPressed:
-                                  _hasAgreedToConsent ? _enrollFace : null,
+                              onPressed: _canEnrol ? _enrollFace : null,
                               icon: Icons.face,
-                              tooltip: _hasAgreedToConsent
+                              tooltip: _canEnrol
                                   ? 'Enroll facial biometrics'
-                                  : 'Agree to the consent above to enroll',
+                                  : 'Give consent above to enroll',
                             ),
                             _buildActionButton(
                               label: 'Enroll Voice',
-                              onPressed:
-                                  _hasAgreedToConsent && _capturedVideo != null
-                                      ? _enrollVoice
-                                      : null,
+                              onPressed: _canEnrol && _capturedVideo != null
+                                  ? _enrollVoice
+                                  : null,
                               icon: Icons.mic,
-                              tooltip: _hasAgreedToConsent
+                              tooltip: _canEnrol
                                   ? 'Enroll voice biometrics'
-                                  : 'Agree to the consent above to enroll',
+                                  : 'Give consent above to enroll',
                             ),
                             _buildActionButton(
                               label: 'Face Match',
